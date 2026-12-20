@@ -1,0 +1,5 @@
+usr/include/SDL3
+usr/lib/libSDL3.dylib
+usr/lib/libSDL3_test.a
+usr/lib/cmake/SDL3
+usr/lib/pkgconfig/sdl3.pc

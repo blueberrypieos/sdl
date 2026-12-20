@@ -1,0 +1,41 @@
+Source: libsdl3
+Section: community/libs
+Priority: optional
+Maintainer: Maxwell <maxwell@blueberrypieos.com>
+Build-Depends: pietoolchain-host (>= 0.3.4), pietoolchain-sdk (>= 0.3.6),
+ cmake:native (>= 3.22.1), ninja-build:native, pkgconf:native,
+ libwayland-bin:native, libwayland-dev (>= 1.26.0+ds1-1),
+ libxkbcommon-dev (>= 1.13.2+ds1-1), vulkan-headers (>= 1.4.363.0+ds1-1),
+ pie-wayland-protocols (>= 2),
+ blueberry-pie-os-kernel-dev (>= 12377.121.6+pie16)
+Standards-Version: 4.7.4
+Homepage: https://www.libsdl.org/
+Vcs-Git: https://github.com/blueberrypieos/sdl.git -b blueberry-pie-os/latest
+Vcs-Browser: https://github.com/blueberrypieos/sdl
+Rules-Requires-Root: no
+
+Package: libsdl3-0
+Architecture: darwin-arm64
+Depends: libwayland (>= 1.26.0+ds1-1), libxkbcommon (>= 1.13.2+ds1-1),
+ corefoundation (>= 1153.18+ds1-1), iokit (>= 100231.120.3+ds1-1),
+ libsystem (>= 1356-3)
+Recommends: libvulkan (>= 1.4.363.0+ds1-1), mesa-vulkan-drivers
+Description: Simple DirectMedia Layer runtime
+ SDL provides window, input and rendering interfaces for games and
+ multimedia applications. It uses Wayland and Vulkan.
+
+Package: libsdl3-dev
+Section: community/libdevel
+Architecture: darwin-arm64
+Depends: libsdl3-0 (= ${binary:Version}), libwayland-dev (>= 1.26.0+ds1-1),
+ libxkbcommon-dev (>= 1.13.2+ds1-1)
+Description: Simple DirectMedia Layer development files
+ Headers, pkg-config metadata, CMake files and the test library for
+ building against SDL 3.
+
+Package: libsdl3-tests
+Section: community/misc
+Architecture: darwin-arm64
+Depends: libsdl3-0 (= ${binary:Version}), libsystem (>= 1356-3)
+Description: Simple DirectMedia Layer test programs
+ Programs to test Wayland displays, Vulkan rendering, gamepads and keyboards.

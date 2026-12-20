@@ -1,0 +1,17 @@
+Description: Build and install the PIE display and gamepad probe
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-19
+---
+--- a/test/CMakeLists.txt
++++ b/test/CMakeLists.txt
+@@ -453,7 +453,8 @@
+ add_sdl_test_executable(testcustomcursor SOURCES testcustomcursor.c)
+ add_sdl_test_executable(testvulkan SOURCES testvulkan.c)
+ if(SDL_PIE AND SDL_INSTALL_TESTS)
+-    set(pie_tests testvulkan testgpu_spinning_cube testsprite testcontroller checkkeys testdisplayinfo)
++    add_sdl_test_executable(sdl3-pie-probe SOURCES "${SDL3_SOURCE_DIR}/debian/src/sdl3-pie-probe.c")
++    set(pie_tests testvulkan testgpu_spinning_cube testsprite testcontroller checkkeys testdisplayinfo sdl3-pie-probe)
+     add_custom_target(sdl-pie-tests DEPENDS ${pie_tests})
+     install(TARGETS ${pie_tests} DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/sdl3-tests)
+     install(FILES icon.png DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/sdl3-tests)

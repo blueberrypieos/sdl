@@ -1,0 +1,134 @@
+Description: Load the PIE Vulkan library and install graphics and input tests
+ Copy only the icon of the installed tests into the build tree.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-19
+---
+--- a/src/video/wayland/SDL_waylandvulkan.c
++++ b/src/video/wayland/SDL_waylandvulkan.c
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: load the PIE Vulkan library for Wayland (zlib licence, condition 2). */
+ 
+ /*
+  * @author Mark Callow, www.edgewise-consulting.com. Based on Jacob Lifshay's
+@@ -35,7 +36,9 @@
+ 
+ #include "SDL_waylandvulkan.h"
+ 
+-#ifdef SDL_PLATFORM_OPENBSD
++#ifdef SDL_PLATFORM_PIE
++#define DEFAULT_VULKAN "/usr/lib/libvulkan.1.dylib"
++#elif defined(SDL_PLATFORM_OPENBSD)
+ #define DEFAULT_VULKAN "libvulkan.so"
+ #else
+ #define DEFAULT_VULKAN "libvulkan.so.1"
+--- a/src/video/offscreen/SDL_offscreenvulkan.c
++++ b/src/video/offscreen/SDL_offscreenvulkan.c
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: load the PIE Vulkan library for offscreen rendering (zlib licence, condition 2). */
+ #include "SDL_internal.h"
+ 
+ #if defined(SDL_VIDEO_VULKAN) && defined(SDL_VIDEO_DRIVER_OFFSCREEN)
+@@ -27,7 +28,9 @@
+ 
+ 
+ static const char *s_defaultPaths[] = {
+-#if defined(SDL_PLATFORM_WINDOWS)
++#if defined(SDL_PLATFORM_PIE)
++    "/usr/lib/libvulkan.1.dylib"
++#elif defined(SDL_PLATFORM_WINDOWS)
+     "vulkan-1.dll"
+ #elif defined(SDL_PLATFORM_APPLE)
+     "vulkan.framework/vulkan",
+--- a/test/testsprite.c
++++ b/test/testsprite.c
+@@ -9,6 +9,7 @@
+   including commercial applications, and to alter it and redistribute it
+   freely.
+ */
++/* Modified 2026-12-19: select accelerated renderers on PIE. */
+ /* Simple program:  Move N sprites around on the screen as fast as possible */
+ 
+ #define SDL_MAIN_USE_CALLBACKS 1
+@@ -500,6 +501,11 @@
+         }
+         i += consumed;
+     }
++#ifdef SDL_PLATFORM_PIE
++    if (!state->renderdriver) {
++        state->renderdriver = "vulkan,gpu";
++    }
++#endif
+     if (!SDLTest_CommonInit(state)) {
+         return SDL_APP_FAILURE;
+     }
+--- a/test/CMakeLists.txt
++++ b/test/CMakeLists.txt
+@@ -1,3 +1,4 @@
++# Modified 2026-12-19: build and install the PIE display and input tests with their icon.
+ #
+ # CMake script for building the SDL tests
+ #
+@@ -30,7 +31,7 @@
+ set(HAVE_TESTS_LINK_SHARED "${SDL_TESTS_LINK_SHARED}" PARENT_SCOPE)
+ 
+ # CMake incorrectly detects opengl32.lib being present on MSVC ARM64
+-if(NOT (MSVC AND SDL_CPU_ARM64))
++if(NOT SDL_PIE AND NOT (MSVC AND SDL_CPU_ARM64))
+     # Prefer GLVND, if present
+     set(OpenGL_GL_PREFERENCE GLVND)
+     find_package(OpenGL)
+@@ -41,7 +42,11 @@
+ )
+ target_link_libraries(sdltests_utils PRIVATE SDL3::Headers)
+ 
+-file(GLOB RESOURCE_FILES *.png *.wav *.csv *.hex moose.dat utf8.txt)
++if(SDL_PIE)
++    set(RESOURCE_FILES "${CMAKE_CURRENT_SOURCE_DIR}/icon.png")
++else()
++    file(GLOB RESOURCE_FILES *.png *.wav *.csv *.hex moose.dat utf8.txt)
++endif()
+ 
+ option(SDLTEST_TRACKMEM "Run tests with --trackmem" OFF)
+ 
+@@ -122,7 +127,9 @@
+ endif()
+ 
+ check_include_file(signal.h LIBC_HAS_SIGNAL_H)
+-check_include_file(libudev.h HAVE_LIBUDEV_H)
++if(NOT SDL_PIE)
++    check_include_file(libudev.h HAVE_LIBUDEV_H)
++endif()
+ 
+ function(add_sdl_test_executable TARGET)
+     cmake_parse_arguments(AST "BUILD_DEPENDENT;NONINTERACTIVE;NEEDS_RESOURCES;TESTUTILS;THREADS;MAIN_CALLBACKS;NOTRACKMEM" "" "DEPENDS;DISABLE_THREADS_ARGS;NONINTERACTIVE_TIMEOUT;NONINTERACTIVE_ARGS;INSTALLED_ARGS;SOURCES" ${ARGN})
+@@ -179,7 +186,7 @@
+         else()
+             add_dependencies(${TARGET} copy-sdl-test-resources)
+         endif()
+-        if(APPLE)
++        if(APPLE AND NOT SDL_PIE)
+             # Make sure resource files get installed into macOS/iOS .app bundles.
+             set_target_properties(${TARGET} PROPERTIES RESOURCE "${RESOURCE_FILES}")
+         endif()
+@@ -445,6 +452,14 @@
+ add_sdl_test_executable(testbounds NONINTERACTIVE SOURCES testbounds.c)
+ add_sdl_test_executable(testcustomcursor SOURCES testcustomcursor.c)
+ add_sdl_test_executable(testvulkan SOURCES testvulkan.c)
++if(SDL_PIE AND SDL_INSTALL_TESTS)
++    set(pie_tests testvulkan testgpu_spinning_cube testsprite testcontroller checkkeys testdisplayinfo)
++    add_custom_target(sdl-pie-tests DEPENDS ${pie_tests})
++    install(TARGETS ${pie_tests} DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/sdl3-tests)
++    install(FILES icon.png DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/sdl3-tests)
++    set(HAVE_INSTALL_TESTS TRUE PARENT_SCOPE)
++    return()
++endif()
+ add_sdl_test_executable(testoffscreen SOURCES testoffscreen.c)
+ add_sdl_test_executable(testpopup SOURCES testpopup.c)
+ add_sdl_test_executable(testdialog SOURCES testdialog.c)

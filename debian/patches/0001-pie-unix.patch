@@ -1,0 +1,299 @@
+Description: Select Unix drivers on PIE and use libSystem for executable paths
+ Disable Linux input support on PIE even with a cached probe result.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-20
+---
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,3 +1,5 @@
++# Modified 2026-12-19: select Unix backends and power sources for PIE (zlib licence, condition 2).
++# Modified 2026-12-20: disable cached Linux input support on PIE (zlib licence, condition 2).
+ cmake_minimum_required(VERSION 3.16...4.4)
+ 
+ if(NOT DEFINED CMAKE_BUILD_TYPE)
+@@ -57,6 +59,7 @@
+   set(OpenGL_GL_PREFERENCE GLVND)
+ endif()
+ 
++option(SDL_PIE "Build SDL for PIE" OFF)
+ find_package(PkgConfig)
+ 
+ list(APPEND CMAKE_MODULE_PATH "${SDL3_SOURCE_DIR}/cmake")
+@@ -120,10 +123,14 @@
+ list(APPEND CMAKE_REQUIRED_LINK_OPTIONS ${SDL_CHECK_REQUIRED_LINK_OPTIONS})
+ 
+ # Get the platform
+-SDL_DetectCMakePlatform()
++if(SDL_PIE)
++  set(SDL_CMAKE_PLATFORM PIE)
++else()
++  SDL_DetectCMakePlatform()
++endif()
+ 
+ # Don't mistake macOS for unix
+-if(UNIX AND NOT ANDROID AND NOT APPLE AND NOT RISCOS)
++if(SDL_PIE OR (UNIX AND NOT ANDROID AND NOT APPLE AND NOT RISCOS))
+   set(UNIX_SYS ON)
+ else()
+   set(UNIX_SYS OFF)
+@@ -1765,7 +1772,7 @@
+   CheckPTHREAD()
+   CheckLibUnwind()
+ 
+-elseif(UNIX AND NOT APPLE AND NOT RISCOS AND NOT HAIKU)
++elseif(SDL_PIE OR (UNIX AND NOT APPLE AND NOT RISCOS AND NOT HAIKU))
+ 
+   set(SDL_DISABLE_DLOPEN_NOTES TRUE)
+   if(SDL_DLOPEN_NOTES)
+@@ -1862,12 +1869,16 @@
+       "${SDL3_SOURCE_DIR}/src/core/unix/*.h"
+     )
+ 
+-    check_c_source_compiles("
+-        #include <linux/input.h>
+-        #ifndef EVIOCGNAME
+-        #error EVIOCGNAME() ioctl not available
+-        #endif
+-        int main(int argc, char** argv) { return 0; }" HAVE_LINUX_INPUT_H)
++    if(SDL_PIE)
++      set(HAVE_LINUX_INPUT_H FALSE)
++    else()
++      check_c_source_compiles("
++          #include <linux/input.h>
++          #ifndef EVIOCGNAME
++          #error EVIOCGNAME() ioctl not available
++          #endif
++          int main(int argc, char** argv) { return 0; }" HAVE_LINUX_INPUT_H)
++    endif()
+ 
+     if(LINUX)
+       check_c_source_compiles("
+@@ -2108,7 +2119,13 @@
+   set(HAVE_SDL_MISC TRUE)
+ 
+   if(SDL_POWER)
+-    if(LINUX)
++    if(SDL_PIE)
++      sdl_glob_sources("${SDL3_SOURCE_DIR}/src/power/macos/*.c")
++      sdl_link_dependency(power LIBS "-framework CoreFoundation" "-framework IOKit"
++        PKG_CONFIG_LINK_OPTIONS "-Wl,-framework,CoreFoundation" "-Wl,-framework,IOKit")
++      set(SDL_POWER_MACOSX 1)
++      set(HAVE_SDL_POWER TRUE)
++    elseif(LINUX)
+       set(SDL_POWER_LINUX 1)
+       sdl_glob_sources("${SDL3_SOURCE_DIR}/src/power/linux/*.c")
+       set(HAVE_SDL_POWER TRUE)
+@@ -3465,7 +3482,7 @@
+     set(HAVE_SDL_DIALOG TRUE)
+   endif()
+ endif()
+-if(UNIX AND NOT APPLE AND NOT RISCOS AND NOT HAIKU)
++if(SDL_PIE OR (UNIX AND NOT APPLE AND NOT RISCOS AND NOT HAIKU))
+   sdl_sources(${SDL3_SOURCE_DIR}/src/dialog/unix/SDL_zenitymessagebox.h)
+   sdl_sources(${SDL3_SOURCE_DIR}/src/dialog/unix/SDL_zenitymessagebox.c)
+ endif()
+@@ -3870,7 +3887,7 @@
+   set(ARCH_64 FALSE)
+ endif()
+ 
+-if(APPLE)
++if(APPLE AND NOT SDL_PIE)
+   cmake_push_check_state(RESET)
+   check_c_compiler_flag(-fobjc-arc COMPILER_SUPPORTS_FOBJC_ARC)
+   cmake_pop_check_state()
+@@ -3902,7 +3919,7 @@
+   endif()
+ endif()
+ 
+-if(APPLE)
++if(APPLE AND NOT SDL_PIE)
+   get_property(sources TARGET SDL3-collector PROPERTY INTERFACE_SOURCES)
+   foreach(SOURCE_FILE IN LISTS sources)
+     get_filename_component(FILE_EXTENSION ${SOURCE_FILE} EXT)
+@@ -3928,6 +3945,10 @@
+ 
+ add_library(SDL3_Headers INTERFACE)
+ add_library(SDL3::Headers ALIAS SDL3_Headers)
++if(SDL_PIE)
++  sdl_compile_definitions(PUBLIC SDL_PLATFORM_PIE=1)
++  target_compile_definitions(SDL3_Headers INTERFACE SDL_PLATFORM_PIE=1)
++endif()
+ set_property(TARGET SDL3_Headers PROPERTY EXPORT_NAME "Headers")
+ target_include_directories(SDL3_Headers
+   INTERFACE
+--- a/cmake/macros.cmake
++++ b/cmake/macros.cmake
+@@ -1,3 +1,4 @@
++# Modified 2026-12-19: limit PIE compiler checks to C (zlib licence, condition 2).
+ macro(add_to_alloptions _NEWNAME)
+   list(APPEND ALLOPTIONS ${_NEWNAME})
+ endmacro()
+@@ -77,7 +78,7 @@
+   endforeach()
+ endfunction()
+ 
+-if(APPLE)
++if(APPLE AND NOT SDL_PIE)
+   include(CheckOBJCSourceCompiles)
+   enable_language(OBJC)
+ endif()
+@@ -327,7 +328,7 @@
+   include(CheckLinkerFlag)
+ endif()
+ 
+-if(APPLE)
++if(APPLE AND NOT SDL_PIE)
+   check_language(OBJC)
+   if(NOT CMAKE_OBJC_COMPILER)
+     message(WARNING "Cannot find working OBJC compiler.")
+--- a/include/SDL3/SDL_platform_defines.h
++++ b/include/SDL3/SDL_platform_defines.h
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: identify PIE as a Unix platform (zlib licence, condition 2). */
+ 
+ /* WIKI CATEGORY: Platform */
+ 
+@@ -126,7 +127,9 @@
+ #define SDL_PLATFORM_UNIX 1
+ #endif
+ 
+-#ifdef __APPLE__
++#ifdef SDL_PLATFORM_PIE
++#define SDL_PLATFORM_UNIX 1
++#elif defined(__APPLE__)
+ 
+ /**
+  * A preprocessor macro that is only defined if compiling for Apple platforms.
+--- a/src/SDL.c
++++ b/src/SDL.c
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: report PIE as the system name (zlib licence, condition 2). */
+ #include "SDL_internal.h"
+ #include "SDL3/SDL_revision.h"
+ 
+@@ -796,6 +797,8 @@
+     return "Nokia N-Gage";
+ #elif defined(SDL_PLATFORM_OPENBSD)
+     return "OpenBSD";
++#elif defined(SDL_PLATFORM_PIE)
++    return "PIE";
+ #elif defined(SDL_PLATFORM_OS2)
+     return "OS/2";
+ #elif defined(SDL_PLATFORM_OSF)
+--- a/src/filesystem/unix/SDL_sysfilesystem.c
++++ b/src/filesystem/unix/SDL_sysfilesystem.c
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: resolve the PIE executable path through libSystem (zlib licence, condition 2). */
+ #include "SDL_internal.h"
+ 
+ #ifdef SDL_FILESYSTEM_UNIX
+@@ -42,6 +43,31 @@
+ #include <sys/sysctl.h>
+ #endif
+ 
++#ifdef SDL_PLATFORM_PIE
++#include <mach-o/dyld.h>
++
++static char *GetExePath(void)
++{
++    Uint32 size = 0;
++    if (_NSGetExecutablePath(NULL, &size) != -1 || !size) {
++        SDL_SetError("Could not query executable path length");
++        return NULL;
++    }
++    char *path = SDL_malloc(size);
++    if (!path) {
++        return NULL;
++    }
++    char resolved[PATH_MAX];
++    char *result = NULL;
++    if (_NSGetExecutablePath(path, &size) == 0 && realpath(path, resolved)) {
++        result = SDL_strdup(resolved);
++    } else {
++        SDL_SetError("Could not resolve executable path");
++    }
++    SDL_free(path);
++    return result;
++}
++#else
+ static char *readSymLink(const char *path)
+ {
+     char *result = NULL;
+@@ -238,6 +264,8 @@
+     return result;
+ }
+ 
++#endif
++
+ char *SDL_SYS_GetBasePath(void)
+ {
+     char *path = GetExePath();
+--- a/src/stdlib/SDL_getenv.c
++++ b/src/stdlib/SDL_getenv.c
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: use the libSystem environment on PIE (zlib licence, condition 2). */
+ #include "SDL_internal.h"
+ 
+ #include "SDL_getenv_c.h"
+@@ -36,7 +37,7 @@
+       (defined(HAVE_SETENV) || defined(HAVE_PUTENV)) && \
+       (defined(HAVE_UNSETENV) || defined(HAVE_PUTENV))
+ #define HAVE_LIBC_ENVIRONMENT
+-#if defined(SDL_PLATFORM_MACOS)
++#if defined(SDL_PLATFORM_MACOS) || defined(SDL_PLATFORM_PIE)
+ #include <crt_externs.h>
+ #define environ (*_NSGetEnviron())
+ #elif defined(SDL_PLATFORM_FREEBSD)
+--- a/src/io/SDL_iostream.c
++++ b/src/io/SDL_iostream.c
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: flush file descriptors with fsync on PIE (zlib licence, condition 2). */
+ #include "SDL_internal.h"
+ 
+ #if defined(SDL_PLATFORM_WINDOWS)
+@@ -387,7 +388,7 @@
+ 
+ #if defined(SDL_PLATFORM_APPLE)  // Apple doesn't have fdatasync (rather, the symbol exists as an incompatible system call).
+     result = fcntl(fd, F_FULLFSYNC);
+-#elif defined(SDL_PLATFORM_HAIKU)
++#elif defined(SDL_PLATFORM_HAIKU) || defined(SDL_PLATFORM_PIE)
+     result = fsync(fd);
+ #elif defined(HAVE_FDATASYNC)
+     result = fdatasync(fd);
+--- a/src/thread/pthread/SDL_systhread.c
++++ b/src/thread/pthread/SDL_systhread.c
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: use the libSystem thread naming interface on PIE (zlib licence, condition 2). */
+ #include "SDL_internal.h"
+ 
+ #include <pthread.h>
+@@ -143,7 +144,9 @@
+ #endif
+         }
+ #elif defined(HAVE_PTHREAD_SETNAME_NP)
+-#ifdef SDL_PLATFORM_NETBSD
++#ifdef SDL_PLATFORM_PIE
++        pthread_setname_np(name);
++#elif defined(SDL_PLATFORM_NETBSD)
+         pthread_setname_np(pthread_self(), "%s", name);
+ #else
+         if (pthread_setname_np(pthread_self(), name) == ERANGE) {

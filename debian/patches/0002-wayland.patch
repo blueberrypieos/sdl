@@ -1,0 +1,395 @@
+Description: Make EGL optional for Wayland and use POSIX descriptors on PIE
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-19
+---
+--- a/cmake/sdlchecks.cmake
++++ b/cmake/sdlchecks.cmake
+@@ -1,3 +1,4 @@
++# Modified 2026-12-19: check the Wayland graphics dependencies for the selected APIs (zlib licence, condition 2).
+ macro(check_c_source_compiles_static SOURCE VAR)
+   set(saved_CMAKE_TRY_COMPILE_TARGET_TYPE "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+   set(CMAKE_TRY_COMPILE_TARGET_TYPE "STATIC_LIBRARY")
+@@ -556,7 +557,7 @@
+       endif()
+     endif()
+   endif()
+-  if(NOT HAVE_X11)
++  if(NOT HAVE_X11 AND (SDL_OPENGL OR SDL_OPENGLES))
+     # Prevent Mesa from including X11 headers
+     sdl_compile_definitions(PRIVATE "MESA_EGL_NO_X11_HEADERS" "EGL_NO_X11")
+   endif()
+@@ -642,7 +643,10 @@
+ # - HAVE_SDL_LOADSO opt
+ macro(CheckWayland)
+   if(SDL_WAYLAND)
+-    set(WAYLAND_PKG_CONFIG_SPEC "wayland-client>=1.18" wayland-egl wayland-cursor egl "xkbcommon>=0.5.0")
++    set(WAYLAND_PKG_CONFIG_SPEC "wayland-client>=1.18" wayland-cursor "xkbcommon>=0.5.0")
++    if(SDL_OPENGL OR SDL_OPENGLES)
++      list(APPEND WAYLAND_PKG_CONFIG_SPEC wayland-egl egl)
++    endif()
+     set(PC_WAYLAND_FOUND FALSE)
+     if(PKG_CONFIG_FOUND)
+       pkg_check_modules(PC_WAYLAND IMPORTED_TARGET ${WAYLAND_PKG_CONFIG_SPEC})
+@@ -693,12 +697,16 @@
+         message(WARNING "You must have SDL_LoadObject() support for dynamic Wayland loading")
+       endif()
+       FindLibraryAndSONAME(wayland-client LIBDIRS ${PC_WAYLAND_LIBRARY_DIRS})
+-      FindLibraryAndSONAME(wayland-egl LIBDIRS ${PC_WAYLAND_LIBRARY_DIRS})
++      if(SDL_VIDEO_OPENGL_EGL)
++        FindLibraryAndSONAME(wayland-egl LIBDIRS ${PC_WAYLAND_LIBRARY_DIRS})
++      endif()
+       FindLibraryAndSONAME(wayland-cursor LIBDIRS ${PC_WAYLAND_LIBRARY_DIRS})
+       FindLibraryAndSONAME(xkbcommon LIBDIRS ${PC_WAYLAND_LIBRARY_DIRS})
+-      if(SDL_WAYLAND_SHARED AND WAYLAND_CLIENT_LIB AND WAYLAND_EGL_LIB AND WAYLAND_CURSOR_LIB AND XKBCOMMON_LIB AND HAVE_SDL_LOADSO)
++      if(SDL_WAYLAND_SHARED AND WAYLAND_CLIENT_LIB AND (NOT SDL_VIDEO_OPENGL_EGL OR WAYLAND_EGL_LIB) AND WAYLAND_CURSOR_LIB AND XKBCOMMON_LIB AND HAVE_SDL_LOADSO)
+         set(SDL_VIDEO_DRIVER_WAYLAND_DYNAMIC "\"${WAYLAND_CLIENT_LIB_SONAME}\"")
+-        set(SDL_VIDEO_DRIVER_WAYLAND_DYNAMIC_EGL "\"${WAYLAND_EGL_LIB_SONAME}\"")
++        if(SDL_VIDEO_OPENGL_EGL)
++          set(SDL_VIDEO_DRIVER_WAYLAND_DYNAMIC_EGL "\"${WAYLAND_EGL_LIB_SONAME}\"")
++        endif()
+         set(SDL_VIDEO_DRIVER_WAYLAND_DYNAMIC_CURSOR "\"${WAYLAND_CURSOR_LIB_SONAME}\"")
+         set(SDL_VIDEO_DRIVER_WAYLAND_DYNAMIC_XKBCOMMON "\"${XKBCOMMON_LIB_SONAME}\"")
+         set(HAVE_WAYLAND_SHARED TRUE)
+--- a/src/video/wayland/SDL_waylandvideo.h
++++ b/src/video/wayland/SDL_waylandvideo.h
+@@ -18,13 +18,16 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: guard the EGL header (zlib licence, condition 2). */
+ 
+ #include "SDL_internal.h"
+ 
+ #ifndef SDL_waylandvideo_h_
+ #define SDL_waylandvideo_h_
+ 
++#ifdef SDL_VIDEO_OPENGL_EGL
+ #include <EGL/egl.h>
++#endif
+ #include "wayland-util.h"
+ 
+ #include "../SDL_sysvideo.h"
+--- a/src/video/wayland/SDL_waylanddyn.h
++++ b/src/video/wayland/SDL_waylanddyn.h
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: guard the Wayland EGL headers (zlib licence, condition 2). */
+ #ifndef SDL_waylanddyn_h_
+ #define SDL_waylanddyn_h_
+ 
+@@ -138,7 +139,9 @@
+  * pulls in the system Wayland protocol headers instead of ours.
+  */
+ #include "wayland-client-protocol.h"
++#ifdef SDL_VIDEO_OPENGL_EGL
+ #include "wayland-egl.h"
++#endif
+ 
+ #ifdef HAVE_LIBDECOR_H
+ // Must be included before our defines
+@@ -189,7 +192,9 @@
+  * pulls in the system Wayland protocol headers instead of ours.
+  */
+ #include "wayland-client-protocol.h"
++#ifdef SDL_VIDEO_OPENGL_EGL
+ #include "wayland-egl.h"
++#endif
+ 
+ #ifdef HAVE_LIBDECOR_H
+ #include <libdecor.h>
+--- a/src/video/wayland/SDL_waylanddyn.c
++++ b/src/video/wayland/SDL_waylanddyn.c
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: guard the Wayland EGL module (zlib licence, condition 2). */
+ #include "SDL_internal.h"
+ 
+ #ifdef SDL_VIDEO_DRIVER_WAYLAND
+@@ -120,7 +121,7 @@
+     return fn;
+ }
+ 
+-#else
++#elif defined(SDL_VIDEO_OPENGL_EGL)
+ 
+ #include <wayland-egl.h>
+ 
+@@ -194,7 +195,9 @@
+ 
+         if (SDL_WAYLAND_HAVE_WAYLAND_CLIENT &&
+             SDL_WAYLAND_HAVE_WAYLAND_CURSOR &&
++#ifdef SDL_VIDEO_OPENGL_EGL
+             SDL_WAYLAND_HAVE_WAYLAND_EGL &&
++#endif
+             SDL_WAYLAND_HAVE_WAYLAND_XKB) {
+             // All required symbols loaded, only libdecor is optional.
+             SDL_ClearError();
+--- a/src/video/wayland/SDL_waylandsym.h
++++ b/src/video/wayland/SDL_waylandsym.h
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: guard the Wayland EGL symbols (zlib licence, condition 2). */
+ 
+ /* *INDENT-OFF* */ // clang-format off
+ 
+@@ -114,11 +115,13 @@
+ SDL_WAYLAND_INTERFACE(wl_data_offer_interface)
+ SDL_WAYLAND_INTERFACE(wl_data_device_manager_interface)
+ 
++#ifdef SDL_VIDEO_OPENGL_EGL
+ SDL_WAYLAND_MODULE(WAYLAND_EGL)
+ SDL_WAYLAND_SYM(struct wl_egl_window *, wl_egl_window_create, (struct wl_surface *, int, int))
+ SDL_WAYLAND_SYM(void, wl_egl_window_destroy, (struct wl_egl_window *))
+ SDL_WAYLAND_SYM(void, wl_egl_window_resize, (struct wl_egl_window *, int, int, int, int))
+ SDL_WAYLAND_SYM(void, wl_egl_window_get_attached_size, (struct wl_egl_window *, int *, int *))
++#endif
+ 
+ SDL_WAYLAND_MODULE(WAYLAND_CURSOR)
+ SDL_WAYLAND_SYM(struct wl_cursor_theme *, wl_cursor_theme_load, (const char *, int , struct wl_shm *))
+--- a/src/video/wayland/SDL_waylandwindow.h
++++ b/src/video/wayland/SDL_waylandwindow.h
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: guard the Wayland EGL window (zlib licence, condition 2). */
+ 
+ #include "SDL_internal.h"
+ 
+@@ -103,8 +104,8 @@
+         WAYLAND_TOPLEVEL_CONSTRAINED_BOTTOM = 0x08
+     } toplevel_constraints;
+ 
++#ifdef SDL_VIDEO_OPENGL_EGL
+     struct wl_egl_window *egl_window;
+-#ifdef SDL_VIDEO_OPENGL_EGL
+     EGLSurface egl_surface;
+ #endif
+     struct zxdg_toplevel_decoration_v1 *server_decoration;
+--- a/src/video/wayland/SDL_waylandwindow.c
++++ b/src/video/wayland/SDL_waylandwindow.c
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: limit EGL window operations to EGL builds (zlib licence, condition 2). */
+ 
+ #include "SDL_internal.h"
+ 
+@@ -318,12 +319,14 @@
+     const bool buffer_size_changed = data->current.pixel_width != old_pixel_width ||
+                                          data->current.pixel_height != old_pixel_height;
+ 
++#ifdef SDL_VIDEO_OPENGL_EGL
+     if (data->egl_window && buffer_size_changed) {
+         WAYLAND_wl_egl_window_resize(data->egl_window,
+                                      data->current.pixel_width,
+                                      data->current.pixel_height,
+                                      0, 0);
+     }
++#endif
+ 
+     if (data->is_fullscreen && window->fullscreen_exclusive) {
+         int output_width;
+@@ -748,6 +751,7 @@
+     surface_frame_done
+ };
+ 
++#ifdef SDL_VIDEO_OPENGL_EGL
+ static const struct wl_callback_listener gles_swap_frame_listener;
+ 
+ static void gles_swap_frame_done(void *data, struct wl_callback *cb, uint32_t time)
+@@ -764,6 +768,7 @@
+ static const struct wl_callback_listener gles_swap_frame_listener = {
+     gles_swap_frame_done
+ };
++#endif
+ 
+ static void handle_xdg_surface_configure(void *data, struct xdg_surface *xdg, uint32_t serial)
+ {
+@@ -2683,19 +2688,18 @@
+     /* The caller guarantees that only one of the GL or Vulkan flags will be set,
+      * and the window will have no previous video flags.
+      */
++#ifdef SDL_VIDEO_OPENGL_EGL
+     if (flags & SDL_WINDOW_OPENGL) {
+         if (!data->egl_window) {
+             data->egl_window = WAYLAND_wl_egl_window_create(data->surface, data->current.pixel_width, data->current.pixel_height);
+         }
+ 
+-#ifdef SDL_VIDEO_OPENGL_EGL
+         // Create the GLES window surface
+         data->egl_surface = SDL_EGL_CreateSurface(_this, window, (NativeWindowType)data->egl_window);
+ 
+         if (data->egl_surface == EGL_NO_SURFACE) {
+             return false; // SDL_EGL_CreateSurface should have set error
+         }
+-#endif
+ 
+         if (!data->gles_swap_frame_event_queue) {
+             data->gles_swap_frame_event_queue = WAYLAND_wl_display_create_queue(data->waylandData->display);
+@@ -2706,7 +2710,9 @@
+         }
+ 
+         return true;
+-    } else if (flags & SDL_WINDOW_VULKAN) {
++    }
++#endif
++    if (flags & SDL_WINDOW_VULKAN) {
+         // Nothing to configure for Vulkan.
+         return true;
+     }
+@@ -2721,8 +2727,10 @@
+     struct wl_surface *external_surface = (struct wl_surface *)SDL_GetPointerProperty(create_props, SDL_PROP_WINDOW_CREATE_WAYLAND_WL_SURFACE_POINTER,
+                                                                                (struct wl_surface *)SDL_GetPointerProperty(create_props, "sdl2-compat.external_window", NULL));
+     const bool custom_surface_role = (external_surface != NULL) || SDL_GetBooleanProperty(create_props, SDL_PROP_WINDOW_CREATE_WAYLAND_SURFACE_ROLE_CUSTOM_BOOLEAN, false);
++#ifdef SDL_VIDEO_OPENGL_EGL
+     const bool create_egl_window = !!(window->flags & SDL_WINDOW_OPENGL) ||
+                                        SDL_GetBooleanProperty(create_props, SDL_PROP_WINDOW_CREATE_WAYLAND_CREATE_EGL_WINDOW_BOOLEAN, false);
++#endif
+ 
+     data = SDL_calloc(1, sizeof(*data));
+     if (!data) {
+@@ -2826,6 +2834,7 @@
+     // Must be called before EGL configuration to set the drawable backbuffer size.
+     ConfigureWindowGeometry(window);
+ 
++#ifdef SDL_VIDEO_OPENGL_EGL
+     /* Fire a callback when the compositor wants a new frame rendered.
+      * Right now this only matters for OpenGL; we use this callback to add a
+      * wait timeout that avoids getting deadlocked by the compositor when the
+@@ -2849,7 +2858,6 @@
+         data->egl_window = WAYLAND_wl_egl_window_create(data->surface, data->current.pixel_width, data->current.pixel_height);
+     }
+ 
+-#ifdef SDL_VIDEO_OPENGL_EGL
+     if (window->flags & SDL_WINDOW_OPENGL) {
+         // Create the GLES window surface
+         data->egl_surface = SDL_EGL_CreateSurface(_this, window, (NativeWindowType)data->egl_window);
+@@ -2895,7 +2903,9 @@
+     SDL_SetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, data->waylandData->display);
+     SDL_SetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, data->surface);
+     SDL_SetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_VIEWPORT_POINTER, data->viewport);
++#ifdef SDL_VIDEO_OPENGL_EGL
+     SDL_SetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_EGL_WINDOW_POINTER, data->egl_window);
++#endif
+ 
+     data->hit_test_result = SDL_HITTEST_NORMAL;
+ 
+@@ -3341,10 +3351,10 @@
+         if (wind->egl_surface) {
+             SDL_EGL_DestroySurface(_this, wind->egl_surface);
+         }
+-#endif
+         if (wind->egl_window) {
+             WAYLAND_wl_egl_window_destroy(wind->egl_window);
+         }
++#endif
+ 
+         if (wind->idle_inhibitor) {
+             zwp_idle_inhibitor_v1_destroy(wind->idle_inhibitor);
+--- a/src/video/wayland/SDL_waylanddatamanager.c
++++ b/src/video/wayland/SDL_waylanddatamanager.c
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: create nonblocking clipboard pipes on PIE (zlib licence, condition 2). */
+ 
+ #include "SDL_internal.h"
+ 
+@@ -88,6 +89,26 @@
+ }
+ #endif
+ 
++static int CreateDataPipe(int pipefd[2])
++{
++#ifdef SDL_PLATFORM_PIE
++    if (pipe(pipefd) < 0) {
++        return -1;
++    }
++    for (int i = 0; i < 2; ++i) {
++        if (fcntl(pipefd[i], F_SETFD, FD_CLOEXEC) < 0 ||
++            fcntl(pipefd[i], F_SETFL, O_NONBLOCK) < 0) {
++            close(pipefd[0]);
++            close(pipefd[1]);
++            return -1;
++        }
++    }
++    return 0;
++#else
++    return pipe2(pipefd, O_CLOEXEC | O_NONBLOCK);
++#endif
++}
++
+ static ssize_t write_pipe(int fd, const void *buffer, size_t total_length, size_t *pos)
+ {
+     int ready = 0;
+@@ -447,7 +468,7 @@
+     data_device = offer->data_device;
+     if (!data_device) {
+         SDL_SetError("Data device not initialized");
+-    } else if (pipe2(pipefd, O_CLOEXEC | O_NONBLOCK) == -1) {
++    } else if (CreateDataPipe(pipefd) == -1) {
+         SDL_SetError("Could not read pipe");
+     } else {
+         if (offer->callback) {
+@@ -536,7 +557,7 @@
+     data_device = offer->data_device;
+     if (!data_device) {
+         SDL_SetError("Data device not initialized");
+-    } else if (pipe2(pipefd, O_CLOEXEC | O_NONBLOCK) == -1) {
++    } else if (CreateDataPipe(pipefd) == -1) {
+         SDL_SetError("Could not read pipe");
+     } else {
+         wl_data_offer_receive(offer->offer, mime_type, pipefd[1]);
+@@ -570,7 +591,7 @@
+     primary_selection_device = offer->primary_selection_device;
+     if (!primary_selection_device) {
+         SDL_SetError("Primary selection device not initialized");
+-    } else if (pipe2(pipefd, O_CLOEXEC | O_NONBLOCK) == -1) {
++    } else if (CreateDataPipe(pipefd) == -1) {
+         SDL_SetError("Could not read pipe");
+     } else {
+         zwp_primary_selection_offer_v1_receive(offer->offer, mime_type, pipefd[1]);
+--- a/src/video/wayland/SDL_waylandshmbuffer.c
++++ b/src/video/wayland/SDL_waylandshmbuffer.c
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: set close-on-exec on the PIE buffer descriptor (zlib licence, condition 2). */
+ 
+ #include "SDL_internal.h"
+ 
+@@ -88,13 +89,23 @@
+         SDL_strlcpy(tmp_path, xdg_path, PATH_MAX);
+         SDL_strlcat(tmp_path, template, PATH_MAX);
+ 
++#ifdef SDL_PLATFORM_PIE
++        fd = mkstemp(tmp_path);
++#else
+         fd = mkostemp(tmp_path, O_CLOEXEC);
++#endif
+         if (fd < 0) {
+             return -1;
+         }
+ 
+         // Need to manually unlink the temp files, or they can persist after close and fill up the temp storage.
+         unlink(tmp_path);
++#ifdef SDL_PLATFORM_PIE
++        if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
++            close(fd);
++            return -1;
++        }
++#endif
+     }
+ 
+     if (!SetTempFileSize(fd, size)) {

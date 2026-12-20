@@ -1,0 +1,11 @@
+debian/build/obj/CMakeFiles/Export/35815d1d52a6ea1175d74784b559bdb6/SDL3headersTargets.cmake
+debian/build/obj/CMakeFiles/Export/35815d1d52a6ea1175d74784b559bdb6/SDL3sharedTargets-minsizerel.cmake
+debian/build/obj/CMakeFiles/Export/35815d1d52a6ea1175d74784b559bdb6/SDL3sharedTargets.cmake
+debian/build/obj/CMakeFiles/Export/35815d1d52a6ea1175d74784b559bdb6/SDL3testTargets-minsizerel.cmake
+debian/build/obj/CMakeFiles/Export/35815d1d52a6ea1175d74784b559bdb6/SDL3testTargets.cmake
+debian/build/obj/SDL3Config.cmake
+debian/build/obj/SDL3ConfigVersion.cmake
+debian/build/obj/include-revision/SDL3/SDL_revision.h
+debian/build/obj/sdl3.pc
+debian/build/obj/wayland-generated-protocols/pie-gamepad-v1-client-protocol.h
+debian/build/obj/wayland-generated-protocols/pie-gamepad-v1-protocol.c

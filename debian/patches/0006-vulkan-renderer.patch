@@ -1,0 +1,214 @@
+Description: Release Vulkan renderer resources and allocate vertex buffers on demand
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-19
+---
+--- a/src/render/vulkan/SDL_render_vulkan.c
++++ b/src/render/vulkan/SDL_render_vulkan.c
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: allocate vertex buffers on demand and unwind renderer setup (zlib licence, condition 2). */
+ #include "SDL_internal.h"
+ 
+ #ifdef SDL_VIDEO_RENDER_VULKAN
+@@ -541,10 +542,6 @@ static void VULKAN_DestroyAll(SDL_Render
+         SDL_free(rendererData->swapchainImages);
+         rendererData->swapchainImages = NULL;
+     }
+-    if (rendererData->swapchain) {
+-        vkDestroySwapchainKHR(rendererData->device, rendererData->swapchain, NULL);
+-        rendererData->swapchain = VK_NULL_HANDLE;
+-    }
+     if (rendererData->fences != NULL) {
+         for (uint32_t i = 0; i < rendererData->swapchainImageCount; i++) {
+             if (rendererData->fences[i] != VK_NULL_HANDLE) {
+@@ -555,6 +552,15 @@ static void VULKAN_DestroyAll(SDL_Render
+         SDL_free(rendererData->fences);
+         rendererData->fences = NULL;
+     }
++    if (rendererData->framebuffers) {
++        for (uint32_t i = 0; i < rendererData->swapchainImageCount; i++) {
++            if (rendererData->framebuffers[i] != VK_NULL_HANDLE) {
++                vkDestroyFramebuffer(rendererData->device, rendererData->framebuffers[i], NULL);
++            }
++        }
++        SDL_free(rendererData->framebuffers);
++        rendererData->framebuffers = NULL;
++    }
+     if (rendererData->swapchainImageViews) {
+         for (uint32_t i = 0; i < rendererData->swapchainImageCount; i++) {
+             if (rendererData->swapchainImageViews[i] != VK_NULL_HANDLE) {
+@@ -568,14 +574,9 @@ static void VULKAN_DestroyAll(SDL_Render
+         SDL_free(rendererData->swapchainImageLayouts);
+         rendererData->swapchainImageLayouts = NULL;
+     }
+-    if (rendererData->framebuffers) {
+-        for (uint32_t i = 0; i < rendererData->swapchainImageCount; i++) {
+-            if (rendererData->framebuffers[i] != VK_NULL_HANDLE) {
+-                vkDestroyFramebuffer(rendererData->device, rendererData->framebuffers[i], NULL);
+-            }
+-        }
+-        SDL_free(rendererData->framebuffers);
+-        rendererData->framebuffers = NULL;
++    if (rendererData->swapchain) {
++        vkDestroySwapchainKHR(rendererData->device, rendererData->swapchain, NULL);
++        rendererData->swapchain = VK_NULL_HANDLE;
+     }
+     for (uint32_t i = 0; i < SDL_arraysize(rendererData->samplers); i++) {
+         if (rendererData->samplers[i] != VK_NULL_HANDLE) {
+@@ -731,6 +732,7 @@ static VkResult VULKAN_AllocateBuffer(VU
+     bufferCreateInfo.usage = usage;
+     result = vkCreateBuffer(rendererData->device, &bufferCreateInfo, NULL, &bufferOut->buffer);
+     if (result != VK_SUCCESS) {
++        bufferOut->buffer = VK_NULL_HANDLE;
+         SET_ERROR_CODE("vkCreateBuffer()", result);
+         return result;
+     }
+@@ -755,6 +757,7 @@ static VkResult VULKAN_AllocateBuffer(VU
+     memoryAllocateInfo.memoryTypeIndex = memoryTypeIndex;
+     result = vkAllocateMemory(rendererData->device, &memoryAllocateInfo, NULL, &bufferOut->deviceMemory);
+     if (result != VK_SUCCESS) {
++        bufferOut->deviceMemory = VK_NULL_HANDLE;
+         VULKAN_DestroyBuffer(rendererData, bufferOut);
+         SET_ERROR_CODE("vkAllocateMemory()", result);
+         return result;
+@@ -1153,8 +1156,10 @@ static void VULKAN_DestroyRenderer(SDL_R
+     if (rendererData) {
+         if (rendererData->device != VK_NULL_HANDLE) {
+             vkDeviceWaitIdle(rendererData->device);
+-            VULKAN_DestroyAll(renderer);
+         }
++        VULKAN_DestroyAll(renderer);
++        SDL_Vulkan_UnloadLibrary();
++        SDL_DestroyProperties(rendererData->create_props);
+         SDL_free(rendererData);
+     }
+ }
+@@ -1768,10 +1773,6 @@ static VkResult VULKAN_CreateDeviceResou
+     bool createDebug = SDL_GetHintBoolean(SDL_HINT_RENDER_VULKAN_DEBUG, false);
+     const char *validationLayerName[] = { SDL_VULKAN_VALIDATION_LAYER_NAME };
+ 
+-    if (!SDL_Vulkan_LoadLibrary(NULL)) {
+-        SDL_LogDebug(SDL_LOG_CATEGORY_RENDER, "SDL_Vulkan_LoadLibrary failed" );
+-        return VK_ERROR_UNKNOWN;
+-    }
+     vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
+     if(!vkGetInstanceProcAddr) {
+         SDL_LogDebug(SDL_LOG_CATEGORY_RENDER, "vkGetInstanceProcAddr is NULL" );
+@@ -1831,6 +1832,7 @@ static VkResult VULKAN_CreateDeviceResou
+         result = vkCreateInstance(&instanceCreateInfo, NULL, &rendererData->instance);
+         SDL_free((void *)instanceExtensionsCopy);
+         if (result != VK_SUCCESS) {
++            rendererData->instance = VK_NULL_HANDLE;
+             SET_ERROR_CODE("vkCreateInstance()", result);
+             return result;
+         }
+@@ -1918,6 +1920,7 @@ static VkResult VULKAN_CreateDeviceResou
+ 
+         result = vkCreateDevice(rendererData->physicalDevice, &deviceCreateInfo, NULL, &rendererData->device);
+         if (result != VK_SUCCESS) {
++            rendererData->device = VK_NULL_HANDLE;
+             SET_ERROR_CODE("vkCreateDevice()", result);
+             VULKAN_DestroyAll(renderer);
+             return result;
+@@ -1949,7 +1952,8 @@ static VkResult VULKAN_CreateDeviceResou
+         return result;
+     }
+ 
+-    if (VULKAN_GetSurfaceFormats(rendererData) != VK_SUCCESS) {
++    result = VULKAN_GetSurfaceFormats(rendererData);
++    if (result != VK_SUCCESS) {
+         VULKAN_DestroyAll(renderer);
+         return result;
+     }
+@@ -1982,11 +1986,6 @@ static VkResult VULKAN_CreateDeviceResou
+         return result;
+     }
+ 
+-    // Create default vertex buffers
+-    for (uint32_t i = 0; i < SDL_VULKAN_NUM_VERTEX_BUFFERS; ++i) {
+-        VULKAN_CreateVertexBuffer(rendererData, i, SDL_VULKAN_VERTEX_BUFFER_DEFAULT_SIZE);
+-    }
+-
+     SDL_PropertiesID props = SDL_GetRendererProperties(renderer);
+     SDL_SetPointerProperty(props, SDL_PROP_RENDERER_VULKAN_INSTANCE_POINTER, rendererData->instance);
+     SDL_SetNumberProperty(props, SDL_PROP_RENDERER_VULKAN_SURFACE_NUMBER, (Sint64)rendererData->surface);
+@@ -2454,9 +2453,9 @@ static VkResult VULKAN_CreateSwapChain(S
+         rendererData->numDescriptorPools[i] = 1;
+         rendererData->descriptorPools[i] = (VkDescriptorPool *)SDL_calloc(1, sizeof(VkDescriptorPool));
+         rendererData->descriptorPools[i][0] = VULKAN_AllocateDescriptorPool(rendererData);
+-        if (result != VK_SUCCESS) {
++        if (!rendererData->descriptorPools[i][0]) {
+             VULKAN_DestroyAll(renderer);
+-            return result;
++            return VK_ERROR_UNKNOWN;
+         }
+     }
+ 
+@@ -2505,12 +2504,15 @@ static VkResult VULKAN_CreateSwapChain(S
+     rendererData->currentConstantBufferOffset = -1;
+     rendererData->currentConstantBufferIndex = 0;
+ 
+-    VULKAN_AcquireNextSwapchainImage(renderer);
++    result = VULKAN_AcquireNextSwapchainImage(renderer);
++    if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
++        return result;
++    }
+ 
+     SDL_PropertiesID props = SDL_GetRendererProperties(renderer);
+     SDL_SetNumberProperty(props, SDL_PROP_RENDERER_VULKAN_SWAPCHAIN_IMAGE_COUNT_NUMBER, rendererData->swapchainImageCount);
+ 
+-    return result;
++    return VK_SUCCESS;
+ }
+ 
+ // Initialize all resources that change when the window's size changes.
+@@ -3335,14 +3337,18 @@ static bool VULKAN_UpdateVertexBuffer(SD
+             return SDL_SetError("Failed to issue intermediate batch");
+         }
+     }
+-    // If the existing vertex buffer isn't big enough, we need to recreate a big enough one
+-    if (dataSizeInBytes > rendererData->vertexBuffers[vbidx].size) {
+-        VULKAN_IssueBatch(rendererData);
+-        VULKAN_WaitForGPU(rendererData);
+-        VULKAN_CreateVertexBuffer(rendererData, vbidx, dataSizeInBytes);
+-    }
+-
+     vertexBuffer = &rendererData->vertexBuffers[vbidx];
++    if (dataSizeInBytes > vertexBuffer->size) {
++        if (vertexBuffer->buffer) {
++            if (VULKAN_IssueBatch(rendererData) != VK_SUCCESS) {
++                return SDL_SetError("Failed to submit vertex buffer");
++            }
++            VULKAN_WaitForGPU(rendererData);
++        }
++        if (VULKAN_CreateVertexBuffer(rendererData, vbidx, SDL_max(dataSizeInBytes, SDL_VULKAN_VERTEX_BUFFER_DEFAULT_SIZE)) != VK_SUCCESS) {
++            return false;
++        }
++    }
+     SDL_memcpy(vertexBuffer->mappedBufferPtr, vertexData, dataSizeInBytes);
+ 
+     stateCache->vertexBuffer = vertexBuffer->buffer;
+@@ -3604,7 +3610,7 @@ static VkDescriptorPool VULKAN_AllocateD
+     descriptorPoolCreateInfo.maxSets = SDL_VULKAN_MAX_DESCRIPTOR_SETS;
+     result = vkCreateDescriptorPool(rendererData->device, &descriptorPoolCreateInfo, NULL, &descriptorPool);
+     if (result != VK_SUCCESS) {
+-        SET_ERROR_CODE("vkCreateDescrptorPool()", result);
++        SET_ERROR_CODE("vkCreateDescriptorPool()", result);
+         return VK_NULL_HANDLE;
+     }
+ 
+@@ -4592,7 +4598,10 @@ static bool VULKAN_CreateRenderer(SDL_Re
+ 
+     // Save the create props in case we need to recreate on device lost
+     rendererData->create_props = SDL_CreateProperties();
+-    if (!SDL_CopyProperties(create_props, rendererData->create_props)) {
++    if (!rendererData->create_props ||
++        !SDL_CopyProperties(create_props, rendererData->create_props) ||
++        !SDL_Vulkan_LoadLibrary(NULL)) {
++        SDL_DestroyProperties(rendererData->create_props);
+         SDL_free(rendererData);
+         return false;
+     }

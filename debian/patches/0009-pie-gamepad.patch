@@ -1,0 +1,284 @@
+Description: Read gamepads from the compositor through pie_gamepad_v1
+ Bind the PIE gamepad manager. Add a joystick driver that requests the
+ gamepads of each Wayland seat while the joystick subsystem runs.
+ Build the protocol from pie-wayland-protocols.
+ Use Linux controller mappings. Adjust the bindings for the reserved mode
+ button and set the neutral position of each mapped axis.
+ Stop recentering after an event watch closes or quits a joystick.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-20
+---
+--- a/cmake/sdlchecks.cmake
++++ b/cmake/sdlchecks.cmake
+@@ -1,4 +1,5 @@
+ # Modified 2026-12-19: check the Wayland graphics dependencies for the selected APIs (zlib licence, condition 2).
++# Modified 2026-12-19: build the PIE gamepad protocol and joystick driver (zlib licence, condition 2).
+ macro(check_c_source_compiles_static SOURCE VAR)
+   set(saved_CMAKE_TRY_COMPILE_TARGET_TYPE "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+   set(CMAKE_TRY_COMPILE_TARGET_TYPE "STATIC_LIBRARY")
+@@ -693,6 +694,16 @@
+         WaylandProtocolGen("${WAYLAND_SCANNER}" "${WAYLAND_SCANNER_CODE_MODE}" "${SDL3_SOURCE_DIR}/wayland-protocols/${_XML}" "${_PROTL}")
+       endforeach()
+ 
++      if(SDL_PIE)
++        pkg_get_variable(PIE_WAYLAND_PROTOCOLS_DIR pie-wayland-protocols pkgdatadir)
++        if(NOT EXISTS "${PIE_WAYLAND_PROTOCOLS_DIR}/pie/pie-gamepad-v1.xml")
++          message(FATAL_ERROR "PIE Wayland support requires pie-gamepad-v1.xml from pie-wayland-protocols")
++        endif()
++        WaylandProtocolGen("${WAYLAND_SCANNER}" "${WAYLAND_SCANNER_CODE_MODE}" "${PIE_WAYLAND_PROTOCOLS_DIR}/pie/pie-gamepad-v1.xml" "pie-gamepad-v1")
++        sdl_sources("${SDL3_SOURCE_DIR}/debian/src/SDL_piegamepad.c")
++        sdl_include_directories(PRIVATE "${SDL3_SOURCE_DIR}/debian/src")
++      endif()
++
+       if(SDL_WAYLAND_SHARED AND NOT HAVE_SDL_LOADSO)
+         message(WARNING "You must have SDL_LoadObject() support for dynamic Wayland loading")
+       endif()
+--- a/src/joystick/SDL_joystick.c
++++ b/src/joystick/SDL_joystick.c
+@@ -18,6 +18,8 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: add the PIE Wayland joystick driver (zlib licence, condition 2). */
++/* Modified 2026-12-20: stop recentering when an event callback closes the joystick (zlib licence, condition 2). */
+ #include "SDL_internal.h"
+ 
+ // This is the joystick API for Simple DirectMedia Layer
+@@ -73,6 +75,9 @@
+ #ifdef SDL_JOYSTICK_LINUX
+     &SDL_LINUX_JoystickDriver,
+ #endif
++#if defined(SDL_PLATFORM_PIE) && defined(SDL_VIDEO_DRIVER_WAYLAND)
++    &SDL_PIE_WAYLAND_JoystickDriver,
++#endif
+ #ifdef SDL_JOYSTICK_IOKIT
+     &SDL_DARWIN_JoystickDriver,
+ #endif
+@@ -2444,22 +2449,36 @@
+ {
+     int i, j;
+     Uint64 timestamp = SDL_GetTicksNS();
++    SDL_JoystickID instance_id = joystick->instance_id;
+ 
+     SDL_AssertJoysticksLocked();
+ 
++    if (SDL_JoysticksQuitting()) {
++        return;
++    }
++
+     // Tell the app that everything is centered/unpressed...
+     for (i = 0; i < joystick->naxes; i++) {
+         if (joystick->axes[i].has_initial_value) {
+             SDL_SendJoystickAxis(timestamp, joystick, i, joystick->axes[i].zero);
++            if (SDL_GetJoystickFromID(instance_id) != joystick) {
++                return;
++            }
+         }
+     }
+ 
+     for (i = 0; i < joystick->nbuttons; i++) {
+         SDL_SendJoystickButton(timestamp, joystick, i, false);
++        if (SDL_GetJoystickFromID(instance_id) != joystick) {
++            return;
++        }
+     }
+ 
+     for (i = 0; i < joystick->nhats; i++) {
+         SDL_SendJoystickHat(timestamp, joystick, i, SDL_HAT_CENTERED);
++        if (SDL_GetJoystickFromID(instance_id) != joystick) {
++            return;
++        }
+     }
+ 
+     for (i = 0; i < joystick->ntouchpads; i++) {
+@@ -2467,6 +2486,9 @@
+ 
+         for (j = 0; j < touchpad->nfingers; ++j) {
+             SDL_SendJoystickTouchpad(timestamp, joystick, i, j, false, 0.0f, 0.0f, 0.0f);
++            if (SDL_GetJoystickFromID(instance_id) != joystick) {
++                return;
++            }
+         }
+     }
+ }
+@@ -2483,7 +2505,13 @@
+     for (joystick = SDL_joysticks; joystick; joystick = joystick->next) {
+         if (joystick->instance_id == instance_id) {
+             SDL_PrivateJoystickForceRecentering(joystick);
+-            joystick->attached = false;
++            if (!SDL_JoysticksInitialized()) {
++                return;
++            }
++            joystick = SDL_GetJoystickFromID(instance_id);
++            if (joystick) {
++                joystick->attached = false;
++            }
+             break;
+         }
+     }
+--- a/src/joystick/SDL_sysjoystick.h
++++ b/src/joystick/SDL_sysjoystick.h
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: declare the PIE Wayland joystick driver (zlib licence, condition 2). */
+ #include "SDL_internal.h"
+ 
+ #ifndef SDL_sysjoystick_h_
+@@ -254,6 +255,7 @@
+ extern SDL_JoystickDriver SDL_RAWINPUT_JoystickDriver;
+ extern SDL_JoystickDriver SDL_IOS_JoystickDriver;
+ extern SDL_JoystickDriver SDL_LINUX_JoystickDriver;
++extern SDL_JoystickDriver SDL_PIE_WAYLAND_JoystickDriver;
+ extern SDL_JoystickDriver SDL_VIRTUAL_JoystickDriver;
+ extern SDL_JoystickDriver SDL_WGI_JoystickDriver;
+ extern SDL_JoystickDriver SDL_WINDOWS_JoystickDriver;
+--- a/src/video/wayland/SDL_waylandevents.c
++++ b/src/video/wayland/SDL_waylandevents.c
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: attach PIE gamepads to Wayland seats (zlib licence, condition 2). */
+ 
+ #include "SDL_internal.h"
+ 
+@@ -69,6 +70,9 @@
+ #include <unistd.h>
+ #include <xkbcommon/xkbcommon-compose.h>
+ #include <xkbcommon/xkbcommon.h>
++#ifdef SDL_PLATFORM_PIE
++#include "SDL_piegamepad.h"
++#endif
+ 
+ // Weston uses a ratio of 10 units per scroll tick
+ #define WAYLAND_WHEEL_AXIS_UNIT 10
+@@ -3625,6 +3629,9 @@
+     if (display->tablet_manager) {
+         Wayland_SeatInitTabletSupport(seat);
+     }
++#ifdef SDL_PLATFORM_PIE
++    Wayland_PieGamepadAddSeat(seat);
++#endif
+ }
+ 
+ void Wayland_DisplayRemoveWindowReferencesFromSeats(SDL_VideoData *display, SDL_WindowData *window)
+@@ -3640,6 +3647,10 @@
+             pointer_handle_leave(seat, seat->pointer.wl_pointer, 0, window->surface);
+         }
+ 
++#ifdef SDL_PLATFORM_PIE
++        Wayland_PieGamepadRemoveSurface(seat, window->surface);
++#endif
++
+         // Need the safe loop variant here as cancelling a touch point removes it from the list.
+         SDL_WaylandTouchPoint *tp, *temp;
+         wl_list_for_each_safe (tp, temp, &seat->touch.points, link) {
+@@ -3706,6 +3717,9 @@
+         zwp_text_input_v3_destroy(seat->text_input.zwp_text_input);
+     }
+ 
++#ifdef SDL_PLATFORM_PIE
++    Wayland_PieGamepadRemoveSeat(seat);
++#endif
+     Wayland_SeatDestroyKeyboard(seat);
+     Wayland_SeatDestroyPointer(seat);
+     Wayland_SeatDestroyTouch(seat);
+--- a/src/video/wayland/SDL_waylandvideo.c
++++ b/src/video/wayland/SDL_waylandvideo.c
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-19: bind the PIE gamepad manager (zlib licence, condition 2). */
+ 
+ #include "SDL_internal.h"
+ 
+@@ -70,6 +71,9 @@
+ #include "color-management-v1-client-protocol.h"
+ #include "pointer-warp-v1-client-protocol.h"
+ #include "pointer-gestures-unstable-v1-client-protocol.h"
++#ifdef SDL_PLATFORM_PIE
++#include "SDL_piegamepad.h"
++#endif
+ 
+ #ifdef HAVE_LIBDECOR_H
+ #include <libdecor.h>
+@@ -1327,6 +1331,10 @@
+     } else if (SDL_strcmp(interface, "zwp_tablet_manager_v2") == 0) {
+         d->tablet_manager = wl_registry_bind(d->registry, id, &zwp_tablet_manager_v2_interface, 1);
+         Wayland_DisplayInitTabletManager(d);
++#ifdef SDL_PLATFORM_PIE
++    } else if (SDL_strcmp(interface, "pie_gamepad_manager_v1") == 0) {
++        Wayland_PieGamepadInitManager(d, id, version);
++#endif
+     } else if (SDL_strcmp(interface, "zxdg_output_manager_v1") == 0) {
+         version = SDL_min(version, 3); // Versions 1 through 3 are supported.
+         d->xdg_output_manager = wl_registry_bind(d->registry, id, &zxdg_output_manager_v1_interface, version);
+@@ -1563,6 +1571,9 @@
+     wl_list_for_each_safe (seat, tmp, &data->seat_list, link) {
+         Wayland_SeatDestroy(seat, true);
+     }
++#ifdef SDL_PLATFORM_PIE
++    Wayland_PieGamepadQuit(data);
++#endif
+ 
+     Wayland_FiniMouse(data);
+ 
+--- a/src/joystick/SDL_gamepad.c
++++ b/src/joystick/SDL_gamepad.c
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-20: adapt gamepad bindings to PIE input (zlib licence, condition 2). */
+ #include "SDL_internal.h"
+ 
+ // This is the gamepad API for Simple DirectMedia Layer
+@@ -35,6 +36,10 @@
+ #include "../events/SDL_events_c.h"
+ #include "../SDL_hints_c.h"
+ 
++#if defined(SDL_PLATFORM_PIE) && defined(SDL_VIDEO_DRIVER_WAYLAND)
++#include "SDL_piegamepad.h"
++#endif
++
+ #ifdef SDL_PLATFORM_WIN32
+ #include "../core/windows/SDL_windows.h"
+ #endif
+@@ -2016,6 +2021,14 @@
+         SDL_FixupHIDAPIMapping(gamepad);
+     }
+ 
++#if defined(SDL_PLATFORM_PIE) && defined(SDL_VIDEO_DRIVER_WAYLAND)
++    if (gamepad->joystick->driver == &SDL_PIE_WAYLAND_JoystickDriver) {
++        gamepad->num_bindings = Wayland_PieGamepadApplyMapping(gamepad->joystick, gamepad->bindings, gamepad->num_bindings,
++                                                               pGamepadMapping->priority == SDL_GAMEPAD_MAPPING_PRIORITY_DEFAULT);
++        return;
++    }
++#endif
++
+     // Set the zero point for triggers
+     for (i = 0; i < gamepad->num_bindings; ++i) {
+         SDL_GamepadBinding *binding = &gamepad->bindings[i];
+--- a/src/joystick/SDL_gamepad_db.h
++++ b/src/joystick/SDL_gamepad_db.h
+@@ -18,6 +18,7 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++/* Modified 2026-12-20: include Linux controller mappings on PIE (zlib licence, condition 2). */
+ #include "SDL_internal.h"
+ 
+ /* Default mappings we support
+@@ -508,7 +509,7 @@
+     "03000000830500006020000000010000,iBuffalo SNES Controller,a:b1,b:b0,back:b6,dpdown:+a1,dpleft:-a0,dpright:+a0,dpup:-a1,leftshoulder:b4,rightshoulder:b5,start:b7,x:b3,y:b2,hint:!SDL_GAMECONTROLLER_USE_BUTTON_LABELS:=1,",
+     "03000000830500006020000000000000,iBuffalo USB 2-axis 8-button Gamepad,a:b1,b:b0,back:b6,leftshoulder:b4,leftx:a0,lefty:a1,rightshoulder:b5,start:b7,x:b3,y:b2,",
+ #endif
+-#if defined(SDL_JOYSTICK_LINUX) || defined(SDL_PLATFORM_OPENBSD)
++#if defined(SDL_JOYSTICK_LINUX) || defined(SDL_PLATFORM_OPENBSD) || defined(SDL_PLATFORM_PIE)
+     "05000000c82d00001230000000010000,8BitDo 2.4G Wireless Controller,a:b0,b:b1,back:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b6,leftstick:b13,lefttrigger:a5,leftx:a0,lefty:a1,paddle1:b2,paddle2:b5,rightshoulder:b7,rightstick:b14,righttrigger:a4,rightx:a2,righty:a3,start:b11,x:b3,y:b4,",
+     "03000000c82d00001930000011010000,8BitDo 64 Bluetooth Controller,a:b0,b:b1,back:-a3,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b6,leftstick:b13,lefttrigger:a5,leftx:a0,lefty:a1,misc1:b17,misc2:+a2,misc3:b10,rightshoulder:b7,righttrigger:a4,start:b11,x:+a3,y:-a2,",
+     "05000000c82d00001930000001000000,8BitDo 64 Bluetooth Controller,a:b0,b:b1,back:-a3,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b6,leftstick:b13,lefttrigger:a5,leftx:a0,lefty:a1,misc1:b17,misc2:+a2,misc3:b10,rightshoulder:b7,righttrigger:a4,start:b11,x:+a3,y:-a2,",

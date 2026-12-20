@@ -1,0 +1,46 @@
+#!/usr/bin/make -f
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 The Blueberry Pie OS Authors
+
+ifneq ($(shell pwd -P | LC_ALL=C awk '!/^[A-Za-z0-9\/._+~-]+$$/ { bad = 1 } END { print ((bad || NR != 1) ? "bad" : "ok") }'),ok)
+$(error debian/rules: the path of the tree may have only letters, digits and /._+~-: $(CURDIR))
+endif
+ifneq ($(CURDIR),$(shell pwd -P))
+$(error debian/rules: make does not see the path of the tree as the shell does)
+endif
+ifneq ($(shell test -L debian -o -L debian/build -o -L debian/files.new && echo link; \
+	test -d debian/build && find debian/build -mindepth 1 -maxdepth 1 -type l; \
+	test -d debian/build/pie && find debian/build/pie -mindepth 1 -type l \( -xtype d -o \
+		\( ! -path debian/build/pie/bin/install_name_tool ! -path debian/build/pie/bin/otool \) \)),)
+$(error debian/rules: debian, debian/build or something rules.mk writes in it is a symlink)
+endif
+
+include /usr/share/pietoolchain/rules.mk
+
+PIE_SYSROOT_DIRS += usr/share/cmake usr/share/pie-wayland-protocols
+
+$(OBJ)/.configured:
+	mkdir -p $(OBJ)
+	cmake -G Ninja -S $(SRCROOT) -B $(OBJ) \
+		-DCMAKE_TOOLCHAIN_FILE=$(CMAKE_TOOLCHAIN) -DCMAKE_BUILD_TYPE=MinSizeRel \
+		-DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_NAME_DIR=/usr/lib -DCMAKE_BUILD_WITH_INSTALL_NAME_DIR=ON \
+		-DSDL_PIE=ON -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_FRAMEWORK=OFF -DSDL_INSTALL=ON \
+		-DSDL_TEST_LIBRARY=ON -DSDL_TESTS=ON -DSDL_INSTALL_TESTS=ON -DSDL_EXAMPLES=OFF \
+		-DSDL_VIDEO=ON -DSDL_WAYLAND=ON -DSDL_WAYLAND_SHARED=OFF -DSDL_WAYLAND_LIBDECOR=OFF \
+		-DSDL_OFFSCREEN=ON -DSDL_DUMMYVIDEO=ON -DSDL_OPENGL=OFF -DSDL_OPENGLES=OFF \
+		-DSDL_X11=OFF -DSDL_KMSDRM=OFF -DSDL_COCOA=OFF -DSDL_METAL=OFF -DSDL_RENDER_METAL=OFF \
+		-DSDL_VIVANTE=OFF -DSDL_RPI=OFF -DSDL_ROCKCHIP=OFF -DSDL_OPENVR=OFF \
+		-DSDL_VULKAN=ON -DSDL_RENDER=ON -DSDL_RENDER_VULKAN=ON -DSDL_GPU=ON -DSDL_RENDER_GPU=ON \
+		-DSDL_JOYSTICK=ON -DSDL_HIDAPI=OFF -DSDL_HIDAPI_LIBUSB=OFF -DSDL_LIBUDEV=OFF -DSDL_HAPTIC=OFF \
+		-DSDL_AUDIO=ON -DSDL_DUMMYAUDIO=ON -DSDL_DISKAUDIO=ON -DSDL_OSS=OFF -DSDL_ALSA=OFF \
+		-DSDL_JACK=OFF -DSDL_PIPEWIRE=OFF -DSDL_PULSEAUDIO=OFF -DSDL_SNDIO=OFF \
+		-DSDL_DBUS=OFF -DSDL_IBUS=OFF -DSDL_CAMERA=OFF -DSDL_DIALOG=OFF -DSDL_TRAY=OFF \
+		-DSDL_LIBURING=OFF -DSDL_DLOPEN_NOTES=OFF -DSDL_SYSTEM_ICONV=OFF \
+		-DSDL_POWER=ON -DSDL_PTHREADS=ON -DSDL_PTHREADS_SEM=OFF -DSDL_CLOCK_GETTIME=ON
+	touch $@
+
+install: $(OBJ)/.configured
+	cmake --build $(OBJ) -j$(JOBS) --target sdl-pie-tests
+	DESTDIR=$(ROOT) cmake --install $(OBJ)
+
+.PHONY: install

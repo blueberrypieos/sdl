@@ -1,0 +1,166 @@
+Description: Select Vulkan test extensions and cube features at run time
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-19
+---
+--- a/test/testgpu_spinning_cube.c
++++ b/test/testgpu_spinning_cube.c
+@@ -9,6 +9,7 @@
+   including commercial applications, and to alter it and redistribute it
+   freely.
+ */
++/* Modified 2026-12-19: request the features used by the cube on PIE. */
+ 
+ /* Note: This demo shows an example of using the SDL 2D renderer in combination
+  *       with the full GPU API. This is purely to demonstrate offline rendering
+@@ -830,20 +831,32 @@ static void init_render_state(int msaa)
+     SDL_GPUShader *fragment_shader;
+     int i;
+ 
++#ifdef SDL_PLATFORM_PIE
++    SDL_PropertiesID props = SDL_CreateProperties();
++    CHECK_CREATE(props, "GPU properties");
++    if (SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true) &&
++        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, true) &&
++        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN, false) &&
++        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, false) &&
++        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN, false) &&
++        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN, false) &&
++        (!state->gpudriver || SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, state->gpudriver))) {
++        gpu_device = SDL_CreateGPUDeviceWithProperties(props);
++    }
++    SDL_DestroyProperties(props);
++#else
+     gpu_device = SDL_CreateGPUDevice(
+         TESTGPU_SUPPORTED_FORMATS,
+         true,
+         state->gpudriver
+     );
++#endif
+     CHECK_CREATE(gpu_device, "GPU device");
+ 
+     /* Claim the windows */
+ 
+     for (i = 0; i < state->num_windows; i++) {
+-        SDL_ClaimWindowForGPUDevice(
+-            gpu_device,
+-            state->windows[i]
+-        );
++        CHECK_CREATE(SDL_ClaimWindowForGPUDevice(gpu_device, state->windows[i]), "GPU swapchain");
+     }
+ 
+     /* Create shaders */
+@@ -916,6 +929,9 @@ static void init_render_state(int msaa)
+     pipelinedesc.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D16_UNORM;
+     pipelinedesc.target_info.has_depth_stencil_target = true;
+ 
++#ifdef SDL_PLATFORM_PIE
++    pipelinedesc.rasterizer_state.enable_depth_clip = true;
++#endif
+     pipelinedesc.depth_stencil_state.enable_depth_test = true;
+     pipelinedesc.depth_stencil_state.enable_depth_write = true;
+     pipelinedesc.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+--- a/test/testvulkan.c
++++ b/test/testvulkan.c
+@@ -9,6 +9,7 @@
+   including commercial applications, and to alter it and redistribute it
+   freely.
+ */
++/* Modified 2026-12-19: enable the portability subset when the device advertises it. */
+ #include <stdlib.h>
+ 
+ #include <SDL3/SDL_test_common.h>
+@@ -158,6 +159,7 @@ typedef struct VulkanContext
+     uint32_t graphicsQueueFamilyIndex;
+     uint32_t presentQueueFamilyIndex;
+     VkPhysicalDevice physicalDevice;
++    bool portabilitySubset;
+     VkQueue graphicsQueue;
+     VkQueue presentQueue;
+     VkSemaphore imageAvailableSemaphore;
+@@ -224,16 +226,15 @@ static bool checkVulkanPortability(void)
+     VkExtensionProperties *availableExtensions;
+     bool supported = false;
+ 
+-    vkEnumerateInstanceExtensionProperties(
+-        NULL,
+-        &extensionCount,
+-        NULL);
+-    availableExtensions = SDL_malloc(
+-        extensionCount * sizeof(VkExtensionProperties));
+-    vkEnumerateInstanceExtensionProperties(
+-        NULL,
+-        &extensionCount,
+-        availableExtensions);
++    if (vkEnumerateInstanceExtensionProperties(NULL, &extensionCount, NULL) != VK_SUCCESS || !extensionCount) {
++        return false;
++    }
++    availableExtensions = SDL_calloc(extensionCount, sizeof(*availableExtensions));
++    if (!availableExtensions ||
++        vkEnumerateInstanceExtensionProperties(NULL, &extensionCount, availableExtensions) != VK_SUCCESS) {
++        SDL_free(availableExtensions);
++        return false;
++    }
+ 
+     for (i = 0; i < extensionCount; i += 1) {
+         if (SDL_strcmp(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME, availableExtensions[i].extensionName) == 0) {
+@@ -267,6 +268,9 @@ static void createInstance(void)
+ 
+         int count_extensions = count_instance_extensions + 1;
+         instanceExtensions = SDL_malloc(count_extensions * sizeof(const char *));
++        if (!instanceExtensions) {
++            quit(2);
++        }
+         instanceExtensions[0] = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+         SDL_memcpy(&instanceExtensions[1], instance_extensions, count_instance_extensions * sizeof(const char*));
+ 
+@@ -362,6 +366,7 @@ static void findPhysicalDevice(void)
+         uint32_t queueFamilyIndex;
+         uint32_t deviceExtensionCount = 0;
+         bool hasSwapchainExtension = false;
++        bool hasPortabilitySubset = false;
+         bool supportsPresent;
+         uint32_t i;
+ 
+@@ -475,13 +480,15 @@ static void findPhysicalDevice(void)
+         for (i = 0; i < deviceExtensionCount; i++) {
+             if (SDL_strcmp(deviceExtensions[i].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
+                 hasSwapchainExtension = true;
+-                break;
++            } else if (SDL_strcmp(deviceExtensions[i].extensionName, "VK_KHR_portability_subset") == 0) {
++                hasPortabilitySubset = true;
+             }
+         }
+         if (!hasSwapchainExtension) {
+             continue;
+         }
+         vulkanContext->physicalDevice = physicalDevice;
++        vulkanContext->portabilitySubset = hasPortabilitySubset;
+         break;
+     }
+     SDL_free(physicalDevices);
+@@ -498,19 +505,17 @@ static void createDevice(void)
+     VkDeviceQueueCreateInfo deviceQueueCreateInfo[2] = { { 0 }, { 0 } };
+     static const float queuePriority[] = { 1.0f };
+     VkDeviceCreateInfo deviceCreateInfo = { 0 };
+-    static const char *const deviceExtensionNames[] = {
+-        VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+-#ifdef __APPLE__        
+-        "VK_KHR_portability_subset"
+-#endif        
+-    };
++    const char *deviceExtensionNames[2] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+     VkResult result;
+ 
+     deviceCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+     deviceCreateInfo.queueCreateInfoCount = 0;
+     deviceCreateInfo.pQueueCreateInfos = deviceQueueCreateInfo;
+     deviceCreateInfo.pEnabledFeatures = NULL;
+-    deviceCreateInfo.enabledExtensionCount = SDL_arraysize(deviceExtensionNames);
++    deviceCreateInfo.enabledExtensionCount = 1;
++    if (vulkanContext->portabilitySubset) {
++        deviceExtensionNames[deviceCreateInfo.enabledExtensionCount++] = "VK_KHR_portability_subset";
++    }
+     deviceCreateInfo.ppEnabledExtensionNames = deviceExtensionNames;
+ 
+     deviceQueueCreateInfo[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
