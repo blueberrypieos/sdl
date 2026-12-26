@@ -6,3 +6,4 @@
 0007-gpu-cleanup.patch
 0008-pie-probe.patch
 0009-pie-gamepad.patch
+0011-vsync-default.patch

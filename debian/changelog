@@ -1,3 +1,11 @@
+libsdl3 (3.4.22+ds1-2) blueberry-pie-os; urgency=medium
+
+  * Turn vsync on by default on devices with a battery. A program that says
+    nothing about vsync then draws at the rate of the display. The choice of
+    a program and SDL_RENDER_VSYNC=0 or 1 come first.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Fri, 25 Dec 2026 01:04:51 +0000
+
 libsdl3 (3.4.22+ds1-1) blueberry-pie-os; urgency=medium
 
   * SDL 3.4.22
