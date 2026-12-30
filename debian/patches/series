@@ -7,3 +7,5 @@
 0008-pie-probe.patch
 0009-pie-gamepad.patch
 0011-vsync-default.patch
+0012-vulkan-upload-buffers.patch
+0013-vulkan-suboptimal-swapchain.patch

@@ -1,3 +1,12 @@
+libsdl3 (3.4.22+ds1-3) blueberry-pie-os; urgency=medium
+
+  * Keep the upload buffers of the Vulkan renderer and use them again.
+    Updating a large texture is several times faster.
+  * Make the swapchain of the Vulkan renderer again when it becomes
+    suboptimal. A full-screen program then gets direct scan-out.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Mon, 28 Dec 2026 10:00:55 +0000
+
 libsdl3 (3.4.22+ds1-2) blueberry-pie-os; urgency=medium
 
   * Turn vsync on by default on devices with a battery. A program that says

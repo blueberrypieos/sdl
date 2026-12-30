@@ -1,0 +1,325 @@
+Description: Make the swapchain again when it becomes suboptimal
+ When vkQueuePresentKHR() answers VK_SUBOPTIMAL_KHR, the renderer makes a new
+ swapchain before it acquires the next image. After such an answer of
+ vkAcquireNextImageKHR() it presents that image first.
+ It does so again after a frame in which both calls answered VK_SUCCESS, and at
+ most once in five seconds.
+ A full-screen program then gets images that the display can scan out.
+ The old swapchain is taken down only when the surface has a size and the queues
+ are idle. While there is no swapchain or no acquired image, the next use of the
+ renderer tries again and records nothing.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-30
+---
+--- a/src/render/vulkan/SDL_render_vulkan.c
++++ b/src/render/vulkan/SDL_render_vulkan.c
+@@ -20,6 +20,7 @@
+ */
+ /* Modified 2026-12-19: allocate vertex buffers on demand and unwind renderer setup (zlib licence, condition 2). */
+ /* Modified 2026-12-30: keep the upload buffers of textures and use them again (zlib licence, condition 2). */
++/* Modified 2026-12-30: make the swapchain again when it becomes suboptimal or is missing (zlib licence, condition 2). */
+ #include "SDL_internal.h"
+ 
+ #ifdef SDL_VIDEO_RENDER_VULKAN
+@@ -33,6 +34,7 @@
+ #define SDL_VULKAN_IDLE_UPLOAD_BUFFERS_MAX_SIZE (32 * 1024 * 1024)
+ #define SDL_VULKAN_IDLE_UPLOAD_BUFFER_MAX_AGE   256
+ #define SDL_VULKAN_MAX_DESCRIPTOR_SETS          4096
++#define SDL_VULKAN_SUBOPTIMAL_INTERVAL          5
+ 
+ #define SDL_VULKAN_VALIDATION_LAYER_NAME        "VK_LAYER_KHRONOS_validation"
+ 
+@@ -315,6 +317,11 @@
+     VkSurfaceCapabilitiesKHR surfaceCapabilities;
+     VkSurfaceFormatKHR *surfaceFormats;
+     bool recreateSwapchain;
++    bool imageAcquired;
++    bool suboptimalAcquire;
++    bool ignoreSuboptimal;
++    Uint64 nextSuboptimalReplacement;
++    SDL_Renderer *renderer;
+     int vsync;
+     SDL_PropertiesID create_props;
+ 
+@@ -507,7 +514,7 @@
+ static void VULKAN_DestroyIdleUploadBuffers(VULKAN_RenderData *rendererData);
+ static VkResult VULKAN_WaitForGPU(VULKAN_RenderData *rendererData);
+ static void VULKAN_ResetCommandList(VULKAN_RenderData *rendererData);
+-static void VULKAN_EnsureCommandBuffer(VULKAN_RenderData *rendererData);
++static bool VULKAN_EnsureCommandBuffer(VULKAN_RenderData *rendererData);
+ static void VULKAN_RecordPipelineImageBarrier(VULKAN_RenderData *rendererData, VkAccessFlags sourceAccessMask, VkAccessFlags destAccessMask, VkPipelineStageFlags srcStageFlags, VkPipelineStageFlags dstStageFlags, VkImageLayout destLayout, VkImage image, VkImageLayout *imageLayout);
+ static bool VULKAN_FindMemoryTypeIndex(VULKAN_RenderData *rendererData, uint32_t typeBits, VkMemoryPropertyFlags requiredFlags, VkMemoryPropertyFlags desiredFlags, uint32_t *memoryTypeIndexOut);
+ static VkResult VULKAN_CreateWindowSizeDependentResources(SDL_Renderer *renderer);
+@@ -984,7 +991,12 @@
+     }
+ 
+     if (imageOut->imageLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+-        VULKAN_EnsureCommandBuffer(rendererData);
++        if (!VULKAN_EnsureCommandBuffer(rendererData)) {
++            if (rendererData->device) {
++                VULKAN_DestroyImage(rendererData, imageOut);
++            }
++            return VK_ERROR_UNKNOWN;
++        }
+         VULKAN_RecordPipelineImageBarrier(rendererData,
+             VK_ACCESS_NONE,
+             VK_ACCESS_SHADER_READ_BIT,
+@@ -1066,6 +1078,8 @@
+     rendererData->currentImageAvailableSemaphore = VK_NULL_HANDLE;
+     result = vkAcquireNextImageKHR(rendererData->device, rendererData->swapchain, UINT64_MAX,
+         rendererData->imageAvailableSemaphores[rendererData->currentCommandBufferIndex], VK_NULL_HANDLE, &rendererData->currentSwapchainImageIndex);
++    rendererData->suboptimalAcquire = (result == VK_SUBOPTIMAL_KHR);
++    rendererData->imageAcquired = (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR);
+     if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR) {
+         if (!(renderer->window->flags & SDL_WINDOW_MINIMIZED)) {
+             result = VULKAN_CreateWindowSizeDependentResources(renderer);
+@@ -1088,6 +1102,17 @@
+     if (rendererData->textureRenderTarget) {
+         width = rendererData->textureRenderTarget->width;
+         height = rendererData->textureRenderTarget->height;
++
++        if (rendererData->textureRenderTarget->mainImage.imageLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
++            VULKAN_RecordPipelineImageBarrier(rendererData,
++                VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
++                VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++                VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
++                rendererData->textureRenderTarget->mainImage.image,
++                &rendererData->textureRenderTarget->mainImage.imageLayout);
++        }
+     }
+ 
+     switch (loadOp) {
+@@ -1127,8 +1152,16 @@
+     vkCmdBeginRenderPass(rendererData->currentCommandBuffer, &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
+ }
+ 
+-static void VULKAN_EnsureCommandBuffer(VULKAN_RenderData *rendererData)
++static bool VULKAN_EnsureCommandBuffer(VULKAN_RenderData *rendererData)
+ {
++    if (!rendererData->commandBuffers || !rendererData->imageAcquired) {
++        if (!rendererData->device) {
++            return SDL_SetError("Device lost and couldn't be recovered");
++        }
++        if (VULKAN_CreateWindowSizeDependentResources(rendererData->renderer) != VK_SUCCESS) {
++            return false;
++        }
++    }
+     if (rendererData->currentCommandBuffer == VK_NULL_HANDLE) {
+         rendererData->currentCommandBuffer = rendererData->commandBuffers[rendererData->currentCommandBufferIndex];
+         VULKAN_ResetCommandList(rendererData);
+@@ -1155,13 +1188,16 @@
+                 &rendererData->swapchainImageLayouts[rendererData->currentSwapchainImageIndex]);
+         }
+     }
++    return true;
+ }
+ 
+ static bool VULKAN_ActivateCommandBuffer(SDL_Renderer *renderer, VkAttachmentLoadOp loadOp, VkClearColorValue *clearColor, VULKAN_DrawStateCache *stateCache)
+ {
+     VULKAN_RenderData *rendererData = (VULKAN_RenderData *)renderer->internal;
+ 
+-    VULKAN_EnsureCommandBuffer(rendererData);
++    if (!VULKAN_EnsureCommandBuffer(rendererData)) {
++        return false;
++    }
+ 
+     if (rendererData->currentRenderPass == VK_NULL_HANDLE || loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+         if (rendererData->currentRenderPass != VK_NULL_HANDLE) {
+@@ -2211,6 +2247,19 @@
+         return result;
+     }
+ 
++    VkExtent2D size;
++    size.width = SDL_clamp((uint32_t)w,
++                           rendererData->surfaceCapabilities.minImageExtent.width,
++                           rendererData->surfaceCapabilities.maxImageExtent.width);
++    size.height = SDL_clamp((uint32_t)h,
++                            rendererData->surfaceCapabilities.minImageExtent.height,
++                            rendererData->surfaceCapabilities.maxImageExtent.height);
++    if (size.width == 0 || size.height == 0) {
++        // Don't recreate the swapchain if a side is 0, just fail and continue attempting creation
++        SDL_SetError("Vulkan surface has no size");
++        return VK_ERROR_OUT_OF_DATE_KHR;
++    }
++
+     // clean up previous swapchain resources
+     if (rendererData->swapchainImageViews) {
+         for (uint32_t i = 0; i < rendererData->swapchainImageCount; i++) {
+@@ -2337,13 +2386,7 @@
+         }
+     }
+ 
+-    rendererData->swapchainSize.width = SDL_clamp((uint32_t)w,
+-                                          rendererData->surfaceCapabilities.minImageExtent.width,
+-                                          rendererData->surfaceCapabilities.maxImageExtent.width);
+-
+-    rendererData->swapchainSize.height = SDL_clamp((uint32_t)h,
+-                                           rendererData->surfaceCapabilities.minImageExtent.height,
+-                                           rendererData->surfaceCapabilities.maxImageExtent.height);
++    rendererData->swapchainSize = size;
+ 
+     // Handle rotation
+     rendererData->swapChainPreTransform = rendererData->surfaceCapabilities.currentTransform;
+@@ -2354,11 +2397,6 @@
+         rendererData->swapchainSize.height = tempWidth;
+     }
+ 
+-    if (rendererData->swapchainSize.width == 0 && rendererData->swapchainSize.height == 0) {
+-        // Don't recreate the swapchain if size is (0,0), just fail and continue attempting creation
+-        return VK_ERROR_OUT_OF_DATE_KHR;
+-    }
+-
+     // Choose a present mode. If vsync is requested, then use VK_PRESENT_MODE_FIFO_KHR which is guaranteed to be supported
+     VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
+     if (rendererData->vsync <= 0) {
+@@ -2641,7 +2679,15 @@
+ 
+     // Release resources in the current command list
+     VULKAN_IssueBatch(rendererData);
+-    VULKAN_WaitForGPU(rendererData);
++    result = VULKAN_WaitForGPU(rendererData);
++    if (result == VK_SUCCESS && rendererData->presentQueue != rendererData->graphicsQueue) {
++        result = vkQueueWaitIdle(rendererData->presentQueue);
++    }
++    if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
++        rendererData->recreateSwapchain = true;
++        SET_ERROR_CODE("vkQueueWaitIdle()", result);
++        return result;
++    }
+ 
+     /* The width and height of the swap chain must be based on the display's
+      * non-rotated size.
+@@ -2649,9 +2695,8 @@
+     SDL_GetWindowSizeInPixels(renderer->window, &w, &h);
+ 
+     result = VULKAN_CreateSwapChain(renderer, w, h);
+-    if (result != VK_SUCCESS) {
+-        rendererData->recreateSwapchain = true;
+-    }
++    rendererData->recreateSwapchain = (result != VK_SUCCESS);
++    rendererData->ignoreSuboptimal = false;
+ 
+     rendererData->viewportDirty = true;
+ 
+@@ -2765,6 +2810,10 @@
+     if (!palettedata) {
+         return;
+     }
++    if (!data->device) {
++        SDL_free(palettedata);
++        return;
++    }
+ 
+     /* Because VULKAN_DestroyPalette might be called while the data is in-flight, we need to issue the batch first
+        Unfortunately, this means that deleting a lot of palettes mid-frame will have poor performance. */
+@@ -3016,7 +3065,9 @@
+     VkResult rc;
+     int planeCount = VULKAN_VkFormatGetNumPlanes(format);
+ 
+-    VULKAN_EnsureCommandBuffer(rendererData);
++    if (!VULKAN_EnsureCommandBuffer(rendererData)) {
++        return false;
++    }
+ 
+     int currentUploadBufferIndex = rendererData->currentUploadBuffer[rendererData->currentCommandBufferIndex];
+     VULKAN_Buffer *uploadBuffer = &rendererData->uploadBuffers[rendererData->currentCommandBufferIndex][currentUploadBufferIndex];
+@@ -3252,7 +3303,12 @@
+         return;
+     }
+ 
+-    VULKAN_EnsureCommandBuffer(rendererData);
++    if (!VULKAN_EnsureCommandBuffer(rendererData)) {
++        if (rendererData->device) {
++            VULKAN_DestroyBuffer(rendererData, &textureData->stagingBuffer);
++        }
++        return;
++    }
+ 
+      // Make sure the destination is in the correct resource state
+     VULKAN_RecordPipelineImageBarrier(rendererData,
+@@ -3301,7 +3357,10 @@
+     VULKAN_RenderData *rendererData = (VULKAN_RenderData *)renderer->internal;
+     VULKAN_TextureData *textureData = NULL;
+ 
+-    VULKAN_EnsureCommandBuffer(rendererData);
++    if (!VULKAN_EnsureCommandBuffer(rendererData)) {
++        rendererData->textureRenderTarget = texture ? (VULKAN_TextureData *)texture->internal : NULL;
++        return false;
++    }
+ 
+     if (texture) {
+         textureData = (VULKAN_TextureData *)texture->internal;
+@@ -4210,7 +4269,7 @@
+         rendererData->cliprectDirty = true;
+     }
+ 
+-    if (rendererData->recreateSwapchain) {
++    if (rendererData->recreateSwapchain || !rendererData->imageAcquired) {
+         if (VULKAN_UpdateForWindowSizeChange(renderer) != VK_SUCCESS) {
+             return false;
+         }
+@@ -4423,7 +4482,9 @@
+     VkFormat vkFormat;
+     SDL_Surface *output;
+ 
+-    VULKAN_EnsureCommandBuffer(rendererData);
++    if (!VULKAN_EnsureCommandBuffer(rendererData)) {
++        return NULL;
++    }
+ 
+     // Stop any outstanding renderpass if open
+     if (rendererData->currentRenderPass != VK_NULL_HANDLE) {
+@@ -4637,6 +4698,25 @@
+             return false;
+         }
+ 
++        rendererData->imageAcquired = false;
++
++        if (result == VK_SUCCESS && !rendererData->suboptimalAcquire) {
++            rendererData->ignoreSuboptimal = false;
++        } else if ((result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) && !rendererData->ignoreSuboptimal &&
++                   !rendererData->recreateSwapchain && SDL_GetTicksNS() >= rendererData->nextSuboptimalReplacement &&
++                   VULKAN_WaitForGPU(rendererData) == VK_SUCCESS) {
++            rendererData->nextSuboptimalReplacement = SDL_GetTicksNS() + SDL_SECONDS_TO_NS(SDL_VULKAN_SUBOPTIMAL_INTERVAL);
++            result = VULKAN_CreateWindowSizeDependentResources(renderer);
++            if (result == VK_SUCCESS) {
++                rendererData->ignoreSuboptimal = true;
++                return true;
++            }
++            if (!rendererData->commandBuffers) {
++                goto done;
++            }
++            rendererData->recreateSwapchain = false;
++        }
++
+         rendererData->currentCommandBufferIndex = ( rendererData->currentCommandBufferIndex + 1 ) % rendererData->swapchainImageCount;
+ 
+         // Wait for previous time this command buffer was submitted, will be N frames ago
+@@ -4655,7 +4735,15 @@
+             return false;
+         }
+ 
+-        VULKAN_AcquireNextSwapchainImage(renderer);
++        result = VULKAN_AcquireNextSwapchainImage(renderer);
++
++    done:
++        if (result == VK_ERROR_DEVICE_LOST) {
++            if (VULKAN_HandleDeviceLost(renderer)) {
++                SDL_SetError("Present failed, device lost");
++            }
++            return false;
++        }
+     }
+ 
+     return true;
+@@ -4742,6 +4830,7 @@
+     renderer->DestroyRenderer = VULKAN_DestroyRenderer;
+     renderer->SetVSync = VULKAN_SetVSync;
+     renderer->internal = rendererData;
++    rendererData->renderer = renderer;
+     VULKAN_InvalidateCachedState(renderer);
+ 
+     renderer->name = VULKAN_RenderDriver.name;

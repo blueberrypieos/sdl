@@ -1,0 +1,319 @@
+Description: Keep the upload buffers of textures and use them again
+ SDL_UpdateTexture(), SDL_LockTexture() and their relatives take an idle buffer
+ that is large enough and allocate one when there is none. A buffer becomes
+ idle when the GPU is done with the command buffer that used it. The buffers of
+ a rejected submission are freed.
+ Idle buffers have at most 32 MiB together. The oldest one goes first, and each
+ goes after 256 command buffers without use. When memory runs out, all idle
+ buffers go and the allocation is tried once more.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-30
+---
+--- a/src/render/vulkan/SDL_render_vulkan.c
++++ b/src/render/vulkan/SDL_render_vulkan.c
+@@ -19,6 +19,7 @@
+   3. This notice may not be removed or altered from any source distribution.
+ */
+ /* Modified 2026-12-19: allocate vertex buffers on demand and unwind renderer setup (zlib licence, condition 2). */
++/* Modified 2026-12-30: keep the upload buffers of textures and use them again (zlib licence, condition 2). */
+ #include "SDL_internal.h"
+ 
+ #ifdef SDL_VIDEO_RENDER_VULKAN
+@@ -28,6 +29,9 @@
+ #define SDL_VULKAN_VERTEX_BUFFER_DEFAULT_SIZE   65536
+ #define SDL_VULKAN_CONSTANT_BUFFER_DEFAULT_SIZE 65536
+ #define SDL_VULKAN_NUM_UPLOAD_BUFFERS           32
++#define SDL_VULKAN_NUM_IDLE_UPLOAD_BUFFERS      64
++#define SDL_VULKAN_IDLE_UPLOAD_BUFFERS_MAX_SIZE (32 * 1024 * 1024)
++#define SDL_VULKAN_IDLE_UPLOAD_BUFFER_MAX_AGE   256
+ #define SDL_VULKAN_MAX_DESCRIPTOR_SETS          4096
+ 
+ #define SDL_VULKAN_VALIDATION_LAYER_NAME        "VK_LAYER_KHRONOS_validation"
+@@ -222,6 +226,7 @@
+     VkDeviceMemory deviceMemory;
+     VkBuffer buffer;
+     VkDeviceSize size;
++    VkDeviceSize allocationSize;
+     void *mappedBufferPtr;
+ 
+ } VULKAN_Buffer;
+@@ -329,6 +334,10 @@
+     // Data for staging/allocating textures
+     VULKAN_Buffer **uploadBuffers;
+     int *currentUploadBuffer;
++    VULKAN_Buffer idleUploadBuffers[SDL_VULKAN_NUM_IDLE_UPLOAD_BUFFERS];
++    int idleUploadBufferAges[SDL_VULKAN_NUM_IDLE_UPLOAD_BUFFERS];
++    VkDeviceSize idleUploadBuffersSize;
++    bool gpuUnfinished;
+ 
+     // Data for updating constants
+     VULKAN_Buffer **constantBuffers;
+@@ -495,6 +504,8 @@
+ static void VULKAN_DestroyTexture(SDL_Renderer *renderer, SDL_Texture *texture);
+ static void VULKAN_DestroyBuffer(VULKAN_RenderData *rendererData, VULKAN_Buffer *vulkanBuffer);
+ static void VULKAN_DestroyImage(VULKAN_RenderData *rendererData, VULKAN_Image *vulkanImage);
++static void VULKAN_DestroyIdleUploadBuffers(VULKAN_RenderData *rendererData);
++static VkResult VULKAN_WaitForGPU(VULKAN_RenderData *rendererData);
+ static void VULKAN_ResetCommandList(VULKAN_RenderData *rendererData);
+ static void VULKAN_EnsureCommandBuffer(VULKAN_RenderData *rendererData);
+ static void VULKAN_RecordPipelineImageBarrier(VULKAN_RenderData *rendererData, VkAccessFlags sourceAccessMask, VkAccessFlags destAccessMask, VkPipelineStageFlags srcStageFlags, VkPipelineStageFlags dstStageFlags, VkImageLayout destLayout, VkImage image, VkImageLayout *imageLayout);
+@@ -675,6 +686,7 @@
+         SDL_free(rendererData->currentUploadBuffer);
+         rendererData->currentUploadBuffer = NULL;
+     }
++    VULKAN_DestroyIdleUploadBuffers(rendererData);
+ 
+     if (rendererData->constantBuffers) {
+         SDL_assert(rendererData->numConstantBuffers);
+@@ -723,6 +735,16 @@
+     SDL_zerop(vulkanBuffer);
+ }
+ 
++static VkResult VULKAN_AllocateMemory(VULKAN_RenderData *rendererData, const VkMemoryAllocateInfo *info, VkDeviceMemory *memory)
++{
++    VkResult result = vkAllocateMemory(rendererData->device, info, NULL, memory);
++    if (result != VK_SUCCESS && rendererData->idleUploadBuffersSize > 0) {
++        VULKAN_DestroyIdleUploadBuffers(rendererData);
++        result = vkAllocateMemory(rendererData->device, info, NULL, memory);
++    }
++    return result;
++}
++
+ static VkResult VULKAN_AllocateBuffer(VULKAN_RenderData *rendererData, VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags requiredMemoryProps, VkMemoryPropertyFlags desiredMemoryProps, VULKAN_Buffer *bufferOut)
+ {
+     VkResult result;
+@@ -755,7 +777,7 @@
+     memoryAllocateInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+     memoryAllocateInfo.allocationSize = memoryRequirements.size;
+     memoryAllocateInfo.memoryTypeIndex = memoryTypeIndex;
+-    result = vkAllocateMemory(rendererData->device, &memoryAllocateInfo, NULL, &bufferOut->deviceMemory);
++    result = VULKAN_AllocateMemory(rendererData, &memoryAllocateInfo, &bufferOut->deviceMemory);
+     if (result != VK_SUCCESS) {
+         bufferOut->deviceMemory = VK_NULL_HANDLE;
+         VULKAN_DestroyBuffer(rendererData, bufferOut);
+@@ -776,9 +798,99 @@
+         return result;
+     }
+     bufferOut->size = size;
++    bufferOut->allocationSize = memoryRequirements.size;
+     return result;
+ }
+ 
++static VkResult VULKAN_AcquireUploadBuffer(VULKAN_RenderData *rendererData, VkDeviceSize size, VULKAN_Buffer *bufferOut)
++{
++    const VkDeviceSize maxSize = SDL_max(size * 4, 65536);
++    int best = -1;
++    for (int i = 0; i < SDL_VULKAN_NUM_IDLE_UPLOAD_BUFFERS; ++i) {
++        const VULKAN_Buffer *buffer = &rendererData->idleUploadBuffers[i];
++        if (buffer->buffer != VK_NULL_HANDLE && buffer->size >= size && buffer->size <= maxSize &&
++            (best < 0 || buffer->size < rendererData->idleUploadBuffers[best].size)) {
++            best = i;
++        }
++    }
++    if (best >= 0) {
++        *bufferOut = rendererData->idleUploadBuffers[best];
++        SDL_zero(rendererData->idleUploadBuffers[best]);
++        rendererData->idleUploadBuffersSize -= bufferOut->allocationSize;
++        return VK_SUCCESS;
++    }
++
++    return VULKAN_AllocateBuffer(rendererData, size,
++        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
++        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
++        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
++        bufferOut);
++}
++
++static void VULKAN_DestroyIdleUploadBuffer(VULKAN_RenderData *rendererData, int index)
++{
++    rendererData->idleUploadBuffersSize -= rendererData->idleUploadBuffers[index].allocationSize;
++    VULKAN_DestroyBuffer(rendererData, &rendererData->idleUploadBuffers[index]);
++}
++
++static void VULKAN_DestroyIdleUploadBuffers(VULKAN_RenderData *rendererData)
++{
++    for (int i = 0; i < SDL_VULKAN_NUM_IDLE_UPLOAD_BUFFERS; ++i) {
++        VULKAN_DestroyIdleUploadBuffer(rendererData, i);
++    }
++}
++
++static void VULKAN_ReleaseUploadBuffer(VULKAN_RenderData *rendererData, VULKAN_Buffer *buffer)
++{
++    if (buffer->buffer == VK_NULL_HANDLE || buffer->allocationSize > SDL_VULKAN_IDLE_UPLOAD_BUFFERS_MAX_SIZE) {
++        VULKAN_DestroyBuffer(rendererData, buffer);
++        return;
++    }
++
++    for (;;) {
++        int available = -1;
++        int oldest = -1;
++        for (int i = 0; i < SDL_VULKAN_NUM_IDLE_UPLOAD_BUFFERS; ++i) {
++            if (rendererData->idleUploadBuffers[i].buffer == VK_NULL_HANDLE) {
++                available = i;
++            } else if (oldest < 0 || rendererData->idleUploadBufferAges[i] > rendererData->idleUploadBufferAges[oldest]) {
++                oldest = i;
++            }
++        }
++        if (available >= 0 && rendererData->idleUploadBuffersSize + buffer->allocationSize <= SDL_VULKAN_IDLE_UPLOAD_BUFFERS_MAX_SIZE) {
++            rendererData->idleUploadBuffers[available] = *buffer;
++            rendererData->idleUploadBufferAges[available] = 0;
++            rendererData->idleUploadBuffersSize += buffer->allocationSize;
++            SDL_zerop(buffer);
++            return;
++        }
++        VULKAN_DestroyIdleUploadBuffer(rendererData, oldest);
++    }
++}
++
++static void VULKAN_ReleaseUploadBuffers(VULKAN_RenderData *rendererData, uint32_t index, bool reuse)
++{
++    for (int i = 0; i < rendererData->currentUploadBuffer[index]; ++i) {
++        VULKAN_Buffer *buffer = &rendererData->uploadBuffers[index][i];
++        if (reuse) {
++            VULKAN_ReleaseUploadBuffer(rendererData, buffer);
++        } else {
++            VULKAN_DestroyBuffer(rendererData, buffer);
++        }
++    }
++    rendererData->currentUploadBuffer[index] = 0;
++}
++
++static void VULKAN_AgeIdleUploadBuffers(VULKAN_RenderData *rendererData)
++{
++    for (int i = 0; i < SDL_VULKAN_NUM_IDLE_UPLOAD_BUFFERS; ++i) {
++        if (rendererData->idleUploadBuffers[i].buffer != VK_NULL_HANDLE && ++rendererData->idleUploadBufferAges[i] >= SDL_VULKAN_IDLE_UPLOAD_BUFFER_MAX_AGE) {
++            VULKAN_DestroyIdleUploadBuffer(rendererData, i);
++        }
++    }
++}
++
+ static void VULKAN_DestroyImage(VULKAN_RenderData *rendererData, VULKAN_Image *vulkanImage)
+ {
+     if (vulkanImage->imageView != VK_NULL_HANDLE) {
+@@ -855,7 +967,7 @@
+         memoryAllocateInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+         memoryAllocateInfo.allocationSize = memoryRequirements.size;
+         memoryAllocateInfo.memoryTypeIndex = memoryTypeIndex;
+-        result = vkAllocateMemory(rendererData->device, &memoryAllocateInfo, NULL, &imageOut->deviceMemory);
++        result = VULKAN_AllocateMemory(rendererData, &memoryAllocateInfo, &imageOut->deviceMemory);
+         if (result != VK_SUCCESS) {
+             VULKAN_DestroyImage(rendererData, imageOut);
+             SET_ERROR_CODE("vkAllocateMemory()", result);
+@@ -1068,14 +1180,20 @@
+     return true;
+ }
+ 
+-static void VULKAN_WaitForGPU(VULKAN_RenderData *rendererData)
++static VkResult VULKAN_WaitForGPU(VULKAN_RenderData *rendererData)
+ {
+-    vkQueueWaitIdle(rendererData->graphicsQueue);
++    VkResult result = vkQueueWaitIdle(rendererData->graphicsQueue);
++    rendererData->gpuUnfinished = (result != VK_SUCCESS);
++    return result;
+ }
+ 
+ 
+ static void VULKAN_ResetCommandList(VULKAN_RenderData *rendererData)
+ {
++    if (rendererData->gpuUnfinished) {
++        VULKAN_WaitForGPU(rendererData);
++    }
++
+     vkResetCommandBuffer(rendererData->currentCommandBuffer, 0);
+     for (uint32_t i = 0; i < rendererData->numDescriptorPools[rendererData->currentCommandBufferIndex]; i++) {
+         vkResetDescriptorPool(rendererData->device, rendererData->descriptorPools[rendererData->currentCommandBufferIndex][i], 0);
+@@ -1096,10 +1214,8 @@
+     rendererData->currentConstantBufferIndex = 0;
+ 
+     // Release any upload buffers that were inflight
+-    for (int i = 0; i < rendererData->currentUploadBuffer[rendererData->currentCommandBufferIndex]; ++i) {
+-        VULKAN_DestroyBuffer(rendererData, &rendererData->uploadBuffers[rendererData->currentCommandBufferIndex][i]);
+-    }
+-    rendererData->currentUploadBuffer[rendererData->currentCommandBufferIndex] = 0;
++    VULKAN_AgeIdleUploadBuffers(rendererData);
++    VULKAN_ReleaseUploadBuffers(rendererData, rendererData->currentCommandBufferIndex, !rendererData->gpuUnfinished);
+ }
+ 
+ static VkResult VULKAN_IssueBatch(VULKAN_RenderData *rendererData)
+@@ -1141,6 +1257,9 @@
+     }
+ 
+     result = vkQueueSubmit(rendererData->graphicsQueue, 1, &submitInfo, VK_NULL_HANDLE);
++    if (result != VK_SUCCESS) {
++        VULKAN_ReleaseUploadBuffers(rendererData, rendererData->currentCommandBufferIndex, false);
++    }
+     rendererData->currentImageAvailableSemaphore = VK_NULL_HANDLE;
+ 
+     VULKAN_WaitForGPU(rendererData);
+@@ -2160,9 +2279,7 @@
+     }
+     if (rendererData->currentUploadBuffer) {
+         for (uint32_t i = 0; i < rendererData->swapchainImageCount; ++i) {
+-            for (int j = 0; j < rendererData->currentUploadBuffer[i]; ++j) {
+-                VULKAN_DestroyBuffer(rendererData, &rendererData->uploadBuffers[i][j]);
+-            }
++            VULKAN_ReleaseUploadBuffers(rendererData, i, !rendererData->gpuUnfinished);
+             SDL_free(rendererData->uploadBuffers[i]);
+         }
+         SDL_free(rendererData->uploadBuffers);
+@@ -2904,12 +3021,7 @@
+     int currentUploadBufferIndex = rendererData->currentUploadBuffer[rendererData->currentCommandBufferIndex];
+     VULKAN_Buffer *uploadBuffer = &rendererData->uploadBuffers[rendererData->currentCommandBufferIndex][currentUploadBufferIndex];
+ 
+-    rc = VULKAN_AllocateBuffer(rendererData, uploadBufferSize,
+-        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+-        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+-        uploadBuffer);
++    rc = VULKAN_AcquireUploadBuffer(rendererData, uploadBufferSize, uploadBuffer);
+     if (rc != VK_SUCCESS) {
+         return false;
+     }
+@@ -3112,13 +3224,7 @@
+     VkDeviceSize pixelSize = VULKAN_GetBytesPerPixel(textureData->mainImage.format, 0);
+     VkDeviceSize length = rect->w * pixelSize;
+     VkDeviceSize stagingBufferSize = length * rect->h;
+-    rc = VULKAN_AllocateBuffer(rendererData,
+-        stagingBufferSize,
+-        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+-        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+-        &textureData->stagingBuffer);
++    rc = VULKAN_AcquireUploadBuffer(rendererData, stagingBufferSize, &textureData->stagingBuffer);
+     if (rc != VK_SUCCESS) {
+         return false;
+     }
+@@ -3184,10 +3290,10 @@
+         textureData->mainImage.image,
+         &textureData->mainImage.imageLayout);
+ 
+-    // Execute the command list before releasing the staging buffer
++    const int index = rendererData->currentCommandBufferIndex;
++    rendererData->uploadBuffers[index][rendererData->currentUploadBuffer[index]++] = textureData->stagingBuffer;
++    SDL_zero(textureData->stagingBuffer);
+     VULKAN_IssueBatch(rendererData);
+-
+-    VULKAN_DestroyBuffer(rendererData, &textureData->stagingBuffer);
+ }
+ 
+ static bool VULKAN_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
+@@ -4526,6 +4632,7 @@
+         presentInfo.pImageIndices = &rendererData->currentSwapchainImageIndex;
+         result = vkQueuePresentKHR(rendererData->presentQueue, &presentInfo);
+         if ((result != VK_SUCCESS) && (result != VK_ERROR_OUT_OF_DATE_KHR) && (result != VK_ERROR_SURFACE_LOST_KHR) && (result != VK_SUBOPTIMAL_KHR )) {
++            VULKAN_WaitForGPU(rendererData);
+             SET_ERROR_CODE("vkQueuePresentKHR()", result);
+             return false;
+         }
+@@ -4542,6 +4649,7 @@
+                     // Recovering from device lost failed, error is already set
+                 }
+             } else {
++                VULKAN_WaitForGPU(rendererData);
+                 SET_ERROR_CODE("vkWaitForFences()", result);
+             }
+             return false;
